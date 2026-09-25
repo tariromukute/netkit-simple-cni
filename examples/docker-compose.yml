@@ -1,0 +1,18 @@
+# sudo nerdctl compose -f examples/docker-compose.yml up -d
+services:
+  server:
+    image: tariromukute/iperf3
+    command: ["sh", "-c", "iperf3 -s"]
+    networks:
+      netkitnet:
+        ipv4_address: 10.60.0.100
+  client:
+    image: tariromukute/iperf3
+    command: ["sh", "-c", "sleep infinity"]
+    networks:
+      - netkitnet
+
+networks:
+  netkitnet:
+    name: netkit-network
+    external: true

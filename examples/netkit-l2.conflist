@@ -1,0 +1,19 @@
+{
+  "cniVersion": "1.0.0",
+  "name": "netkit-l2-network",
+  "plugins": [
+    {
+      "type": "netkit-simple-cni",
+      "mode": "l2",
+      "device": "netkit",
+      "gatewayDevice": "nkgw0",
+      "ipMasq": true,
+      "ipam": {
+        "type": "host-local",
+        "subnet": "10.61.0.0/16",
+        "gateway": "10.61.0.1",
+        "routes": [{ "dst": "0.0.0.0/0" }]
+      }
+    }
+  ]
+}

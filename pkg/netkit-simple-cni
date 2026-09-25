@@ -1,0 +1,470 @@
+#!/bin/bash
+# /opt/cni/bin/netkit-simple-cni
+#
+# A minimal CNI plugin that attaches a container with a netkit device pair and
+# connects it through the host routing table. There is no bridge: every
+# container gets a point-to-point link to the host, a /32 host route, and a
+# default route to a gateway address that lives on a dummy device.
+#
+#   container netns                  host
+#   ┌──────────────┐                 ┌──────────────────────────────────────┐
+#   │ eth0 (peer)  │═══ netkit ═════ │ nkXXXXXXXX (primary)                 │
+#   │ 10.60.0.5/16 │                 │   route 10.60.0.5/32 dev nkXXXXXXXX  │
+#   │ default via  │                 │ nkgw0 (dummy)  10.60.0.1/32          │
+#   │   10.60.0.1  │                 │ FORWARD accept + MASQUERADE for the  │
+#   └──────────────┘                 │   subnet                             │
+#                                    └──────────────────────────────────────┘
+#
+# Config keys (beyond the standard cniVersion/name/type/ipam):
+#   mode           "l3" (default) | "l2"      netkit device mode
+#   device         "netkit" (default) | "veth" veth exists only as the
+#                                               comparison arm for experiments:
+#                                               same topology, different device
+#   gatewayDevice  dummy device that holds the gateway IP (default "nkgw0")
+#   ipMasq         masquerade traffic leaving the subnet (default true)
+#   mtu            MTU for both ends of the pair (default: kernel default)
+#   logFile        append debug logs here (default: no logging)
+#
+# Every ADD also records the container as a logical port in
+# $STATE_ROOT/<network>/ports/. That registry is what a later BPF datapath
+# and the OVS-syntax control plane key `in_port` / `output:` on.
+
+set -Eeo pipefail
+
+STATE_ROOT=${NETKIT_CNI_STATE_ROOT:-/var/lib/cni/netkit-simple-cni}
+LOCK_FILE=${NETKIT_CNI_LOCK_FILE:-/run/netkit-simple-cni.lock}
+IPT="iptables -w 10"
+FWD_CHAIN=NKCNI-FORWARD
+NAT_CHAIN=NKCNI-POSTROUTING
+
+# Anything a sub-command prints on stdout would corrupt the result the runtime
+# parses, so stdout goes to stderr for the whole run and fd 3 carries the
+# result.
+exec 3>&1 1>&2
+
+cni_error() {
+    local code=$1 msg=$2 details=${3:-}
+    log_debug "ERROR code=$code msg=$msg details=$details"
+    # Inside $(...) only the subshell would exit, and the parent would go on
+    # to print a second result. Leave the reporting to the parent.
+    [ "$BASH_SUBSHELL" -gt 0 ] && exit 1
+    if command -v jq >/dev/null 2>&1; then
+        jq -cn --arg v "${CNI_VERSION:-1.0.0}" --argjson c "$code" \
+            --arg m "$msg" --arg d "$details" \
+            '{cniVersion: $v, code: $c, msg: $m, details: $d}' >&3
+    else
+        printf '{"cniVersion":"1.0.0","code":%s,"msg":"%s"}\n' "$code" "$msg" >&3
+    fi
+    exit 1
+}
+
+log_debug() {
+    [ -z "${LOG_FILE:-}" ] && return 0
+    printf '%s [%s] %s\n' "$(date -Iseconds)" "${CNI_COMMAND:-?}" "$*" \
+        >>"$LOG_FILE" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# IPv4 helpers (pure bash, no python dependency)
+# ---------------------------------------------------------------------------
+ip2int() {
+    local IFS=. a b c d
+    read -r a b c d <<<"$1"
+    echo $(( (a << 24) | (b << 16) | (c << 8) | d ))
+}
+
+int2ip() {
+    local n=$1
+    echo "$(( (n >> 24) & 255 )).$(( (n >> 16) & 255 )).$(( (n >> 8) & 255 )).$(( n & 255 ))"
+}
+
+prefix_mask() {
+    local len=$1
+    [ "$len" -eq 0 ] && { echo 0; return; }
+    echo $(( (0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF ))
+}
+
+# network_of 10.60.0.5/16 -> 10.60.0.0/16
+network_of() {
+    local ip=${1%/*} len=${1#*/} mask
+    mask=$(prefix_mask "$len")
+    echo "$(int2ip $(( $(ip2int "$ip") & mask )))/$len"
+}
+
+ip_in_subnet() {
+    local ip=$1 net=${2%/*} len=${2#*/} mask
+    mask=$(prefix_mask "$len")
+    [ $(( $(ip2int "$ip") & mask )) -eq $(( $(ip2int "$net") & mask )) ]
+}
+
+short_id() {
+    printf %s "$1" | sha256sum | cut -c 1-8
+}
+
+cexec() {
+    nsenter --net="$CNI_NETNS" "$@"
+}
+
+find_ipam_bin() {
+    local type dir
+    type=$(jq -r '.ipam.type // empty' <<<"$STDIN")
+    [ -z "$type" ] && cni_error 7 "missing ipam.type" "an IPAM plugin is required"
+    local IFS=:
+    for dir in ${CNI_PATH:-/opt/cni/bin}; do
+        [ -x "$dir/$type" ] && { IPAM_BIN="$dir/$type"; return 0; }
+    done
+    cni_error 7 "IPAM plugin '$type' not found" "searched CNI_PATH=${CNI_PATH:-/opt/cni/bin}"
+}
+
+on_error() {
+    trap - ERR
+    [ "$BASH_SUBSHELL" -gt 0 ] && exit 1
+    cni_error 999 "unexpected failure" "line $1: $2"
+}
+trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+
+# ---------------------------------------------------------------------------
+# Parse input
+# ---------------------------------------------------------------------------
+command -v jq >/dev/null 2>&1 || cni_error 999 "jq not found" "netkit-simple-cni requires jq"
+
+STDIN=$(cat)
+
+if [ "${CNI_COMMAND:-}" = "VERSION" ]; then
+    echo '{"cniVersion": "1.0.0", "supportedVersions": ["0.4.0", "1.0.0"]}' >&3
+    exit 0
+fi
+
+LOG_FILE=$(jq -r '.logFile // empty' <<<"$STDIN")
+CNI_VERSION=$(jq -r '.cniVersion // "1.0.0"' <<<"$STDIN")
+NETWORK_NAME=$(jq -r '.name // empty' <<<"$STDIN")
+MODE=$(jq -r '.mode // "l3"' <<<"$STDIN")
+DEVICE=$(jq -r '.device // "netkit"' <<<"$STDIN")
+GW_DEV=$(jq -r '.gatewayDevice // "nkgw0"' <<<"$STDIN")
+IP_MASQ=$(jq -r 'if has("ipMasq") then .ipMasq else true end' <<<"$STDIN")
+MTU=$(jq -r '.mtu // empty' <<<"$STDIN")
+CFG_SUBNET=$(jq -r '.ipam.subnet // .ipam.ranges[0][0].subnet // empty' <<<"$STDIN")
+CFG_GATEWAY=$(jq -r '.ipam.gateway // .ipam.ranges[0][0].gateway // empty' <<<"$STDIN")
+
+log_debug "CNI_CONTAINERID=${CNI_CONTAINERID:-} CNI_NETNS=${CNI_NETNS:-} CNI_IFNAME=${CNI_IFNAME:-} CNI_ARGS=${CNI_ARGS:-}"
+log_debug "config: $(jq -c 'del(.prevResult)' <<<"$STDIN")"
+
+[ -z "$NETWORK_NAME" ] && cni_error 7 "missing network name" "config must set .name"
+
+case "$DEVICE" in
+    netkit)
+        case "$MODE" in l2|l3) ;; *) cni_error 7 "invalid mode '$MODE'" "mode must be l2 or l3" ;; esac
+        IF_PREFIX=nk ;;
+    veth)
+        # veth always carries Ethernet and ARPs; it has no L3 mode. Refuse
+        # rather than silently measure something other than what was asked.
+        [ "$MODE" = "l2" ] || cni_error 7 "device veth requires mode l2" \
+            "veth has no L3 mode; set \"mode\": \"l2\" for the veth comparison arm"
+        IF_PREFIX=vt ;;
+    *)
+        cni_error 7 "invalid device '$DEVICE'" "device must be netkit or veth" ;;
+esac
+
+[ ${#GW_DEV} -le 15 ] || cni_error 7 "gatewayDevice name too long" "'$GW_DEV' exceeds 15 characters"
+
+case "${CNI_COMMAND:-}" in
+    ADD|CHECK)
+        [ -n "${CNI_CONTAINERID:-}" ] && [ -n "${CNI_NETNS:-}" ] && [ -n "${CNI_IFNAME:-}" ] ||
+            cni_error 4 "missing required environment variables" \
+                "$CNI_COMMAND requires CNI_CONTAINERID, CNI_NETNS and CNI_IFNAME" ;;
+    DEL)
+        [ -n "${CNI_CONTAINERID:-}" ] && [ -n "${CNI_IFNAME:-}" ] ||
+            cni_error 4 "missing required environment variables" \
+                "DEL requires CNI_CONTAINERID and CNI_IFNAME" ;;
+    *)
+        cni_error 4 "unknown CNI_COMMAND '${CNI_COMMAND:-}'" "supported: ADD, DEL, CHECK, VERSION" ;;
+esac
+
+SHORT_ID=$(short_id "${CNI_CONTAINERID}:${CNI_IFNAME}")
+HOST_IFNAME="${IF_PREFIX}${SHORT_ID}"
+TMP_IFNAME="${IF_PREFIX}p${SHORT_ID}"
+CONT_IFNAME="$CNI_IFNAME"
+NET_STATE="$STATE_ROOT/$NETWORK_NAME"
+PORT_RECORD="$NET_STATE/ports/${CNI_CONTAINERID}-${CNI_IFNAME}.json"
+find_ipam_bin
+
+# One lock for the whole command: ADDs from a parallel `compose up` would
+# otherwise race on the gateway device, the iptables chains and port ids.
+mkdir -p "$(dirname "$LOCK_FILE")" "$NET_STATE/ports"
+exec 9>"$LOCK_FILE"
+flock -w 60 9 || cni_error 11 "timed out waiting for $LOCK_FILE" "another CNI invocation holds the lock"
+
+# nerdctl passes the static IPs of *every* network in CNI_ARGS to every
+# plugin. Keep only an IP= that belongs to this network, and strip the rest so
+# the IPAM plugin allocates dynamically instead of failing on a foreign IP.
+filter_cni_args() {
+    local pair kept="" chosen=""
+    local IFS=';'
+    for pair in ${CNI_ARGS:-}; do
+        [ -z "$pair" ] && continue
+        if [[ "$pair" == IP=* ]]; then
+            local ip=${pair#IP=}
+            if [ -z "$chosen" ] && [ -n "$CFG_SUBNET" ] &&
+                [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+                ip_in_subnet "$ip" "$CFG_SUBNET"; then
+                chosen=$ip
+                kept="${kept:+$kept;}$pair"
+            else
+                log_debug "dropping foreign static IP $ip (not in $CFG_SUBNET)"
+            fi
+        else
+            kept="${kept:+$kept;}$pair"
+        fi
+    done
+    export CNI_ARGS="$kept"
+    STATIC_IP="$chosen"
+}
+
+ipt_ensure_jump() {
+    local table=$1 parent=$2 chain=$3
+    $IPT -t "$table" -N "$chain" 2>/dev/null || true
+    $IPT -t "$table" -C "$parent" -j "$chain" 2>/dev/null ||
+        $IPT -t "$table" -I "$parent" 1 -j "$chain"
+}
+
+ipt_ensure_rule() {
+    local table=$1; shift
+    $IPT -t "$table" -C "$@" 2>/dev/null || $IPT -t "$table" -A "$@"
+}
+
+# Host-wide state shared by every container on this network. Idempotent.
+ensure_host_network() {
+    local subnet=$1 gateway=$2 tag="netkit-simple-cni:$NETWORK_NAME"
+
+    sysctl -qw net.ipv4.ip_forward=1
+
+    ip link show "$GW_DEV" >/dev/null 2>&1 || ip link add "$GW_DEV" type dummy
+    ip link set "$GW_DEV" up
+    # /32, deliberately: a subnet-wide address would install a connected
+    # route that swallows traffic for any container lacking a /32 route.
+    ip addr replace "$gateway/32" dev "$GW_DEV"
+
+    # Docker sets the FORWARD policy to DROP, so the subnet needs its own
+    # accept rules ahead of Docker's chains.
+    ipt_ensure_jump filter FORWARD "$FWD_CHAIN"
+    ipt_ensure_rule filter "$FWD_CHAIN" -s "$subnet" -m comment --comment "$tag" -j ACCEPT
+    ipt_ensure_rule filter "$FWD_CHAIN" -d "$subnet" -m conntrack --ctstate RELATED,ESTABLISHED \
+        -m comment --comment "$tag" -j ACCEPT
+
+    if [ "$IP_MASQ" = "true" ]; then
+        ipt_ensure_jump nat POSTROUTING "$NAT_CHAIN"
+        ipt_ensure_rule nat "$NAT_CHAIN" -s "$subnet" ! -d "$subnet" \
+            -m comment --comment "$tag" -j MASQUERADE
+    fi
+
+    # What was built for the network as a whole, so scripts/host-teardown.sh
+    # can undo it after the last container (and its port record) is gone.
+    jq -n --arg subnet "$subnet" --arg gateway "$gateway" --arg gw_dev "$GW_DEV" \
+        --arg mode "$MODE" --arg device "$DEVICE" --argjson ip_masq "$IP_MASQ" \
+        '{subnet: $subnet, gateway: $gateway, gateway_device: $gw_dev,
+          mode: $mode, device: $device, ip_masq: $ip_masq}' >"$NET_STATE/network.json"
+}
+
+next_port_id() {
+    local counter="$NET_STATE/next_port_id" id=1
+    [ -f "$counter" ] && id=$(cat "$counter")
+    echo $(( id + 1 )) >"$counter"
+    echo "$id"
+}
+
+ipam_del() {
+    CNI_COMMAND=DEL "$IPAM_BIN" <<<"$STDIN" >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+# ADD
+# ---------------------------------------------------------------------------
+cmd_add() {
+    filter_cni_args
+
+    local ipam_result allocated_ip gateway subnet
+    if ! ipam_result=$(CNI_COMMAND=ADD "$IPAM_BIN" <<<"$STDIN"); then
+        cni_error 7 "IPAM ADD failed" "$(jq -r '.msg // empty' <<<"$ipam_result" 2>/dev/null || echo "$ipam_result")"
+    fi
+    allocated_ip=$(jq -r '.ips[0].address // empty' <<<"$ipam_result")
+    gateway=$(jq -r '.ips[0].gateway // empty' <<<"$ipam_result")
+    [ -z "$allocated_ip" ] && { ipam_del; cni_error 7 "IPAM returned no address" "$ipam_result"; }
+    [[ "$allocated_ip" == *:* ]] && { ipam_del; cni_error 7 "IPv6 is not supported" "$allocated_ip"; }
+    if [ -z "$gateway" ] || [ "$gateway" = "null" ]; then
+        gateway=${CFG_GATEWAY:-$(int2ip $(( $(ip2int "$(network_of "$allocated_ip" | cut -d/ -f1)") + 1 )))}
+    fi
+    subnet=$(network_of "$allocated_ip")
+    local ip=${allocated_ip%/*}
+    log_debug "allocated $allocated_ip gateway $gateway subnet $subnet static=${STATIC_IP:-no}"
+
+    # From here on, a failure must not leak the link or the lease.
+    trap 'rollback_add "$LINENO" "$BASH_COMMAND"' ERR
+
+    ensure_host_network "$subnet" "$gateway"
+
+    # A retried ADD, or a crashed earlier attempt, can leave links behind.
+    ip link del "$HOST_IFNAME" 2>/dev/null || true
+    ip link del "$TMP_IFNAME" 2>/dev/null || true
+
+    if [ "$DEVICE" = "netkit" ]; then
+        ip link add "$HOST_IFNAME" type netkit mode "$MODE" peer name "$TMP_IFNAME"
+    else
+        ip link add "$HOST_IFNAME" type veth peer name "$TMP_IFNAME"
+    fi
+    if [ -n "$MTU" ]; then
+        ip link set "$HOST_IFNAME" mtu "$MTU"
+        ip link set "$TMP_IFNAME" mtu "$MTU"
+    fi
+
+    ip link set "$TMP_IFNAME" netns "$CNI_NETNS"
+    cexec ip link set "$TMP_IFNAME" name "$CONT_IFNAME"
+    cexec ip link set lo up
+    cexec ip link set "$CONT_IFNAME" up
+    cexec ip addr add "$allocated_ip" dev "$CONT_IFNAME"
+    # onlink: the next hop is the host end of a point-to-point link, whether
+    # or not the gateway falls inside the container's prefix.
+    cexec ip route replace default via "$gateway" dev "$CONT_IFNAME" onlink
+
+    # Keep the host end quiet: no IPv6 link-local chatter on a datapath port.
+    sysctl -qw "net.ipv6.conf.$HOST_IFNAME.disable_ipv6=1" 2>/dev/null || true
+    if [ "$MODE" = "l2" ]; then
+        # With ARP on, a container ARPs for peers in its own prefix. The host
+        # answers on their behalf (they are routed, not bridged). proxy_delay
+        # defaults to up to 0.8s per broadcast request, which would show up as
+        # first-packet latency in every measurement.
+        sysctl -qw "net.ipv4.conf.$HOST_IFNAME.proxy_arp=1"
+        sysctl -qw "net.ipv4.neigh.$HOST_IFNAME.proxy_delay=0"
+    fi
+    ip link set "$HOST_IFNAME" up
+    ip route replace "$ip/32" dev "$HOST_IFNAME" scope link src "$gateway"
+
+    local host_mac cont_mac host_ifindex cont_ifindex port_id
+    host_mac=$(cat "/sys/class/net/$HOST_IFNAME/address")
+    host_ifindex=$(cat "/sys/class/net/$HOST_IFNAME/ifindex")
+    # Not /sys: nsenter --net switches the netns but keeps the host's sysfs.
+    local cont_link
+    cont_link=$(cexec ip -j link show "$CONT_IFNAME")
+    cont_mac=$(jq -r '.[0].address' <<<"$cont_link")
+    cont_ifindex=$(jq -r '.[0].ifindex' <<<"$cont_link")
+
+    # Reuse the port id across a retried ADD for the same attachment.
+    if [ -f "$PORT_RECORD" ]; then
+        port_id=$(jq -r '.port_id' "$PORT_RECORD")
+    else
+        port_id=$(next_port_id)
+    fi
+
+    jq -n \
+        --argjson port_id "$port_id" \
+        --arg network "$NETWORK_NAME" \
+        --arg container_id "$CNI_CONTAINERID" \
+        --arg cni_ifname "$CNI_IFNAME" \
+        --arg netns "$CNI_NETNS" \
+        --arg device "$DEVICE" \
+        --arg mode "$MODE" \
+        --arg host_ifname "$HOST_IFNAME" \
+        --argjson host_ifindex "$host_ifindex" \
+        --arg host_mac "$host_mac" \
+        --arg container_ifname "$CONT_IFNAME" \
+        --argjson container_ifindex "$cont_ifindex" \
+        --arg container_mac "$cont_mac" \
+        --arg ip "$allocated_ip" \
+        --arg gateway "$gateway" \
+        --arg static_ip "${STATIC_IP:-}" \
+        --arg created "$(date -Iseconds)" \
+        '{port_id: $port_id, network: $network, container_id: $container_id,
+          cni_ifname: $cni_ifname, netns: $netns, device: $device, mode: $mode,
+          host_ifname: $host_ifname, host_ifindex: $host_ifindex, host_mac: $host_mac,
+          container_ifname: $container_ifname, container_ifindex: $container_ifindex,
+          container_mac: $container_mac, ip: $ip, gateway: $gateway,
+          static_ip: $static_ip, created: $created}' >"$PORT_RECORD.tmp"
+    mv "$PORT_RECORD.tmp" "$PORT_RECORD"
+
+    trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+
+    jq -n \
+        --arg v "$CNI_VERSION" \
+        --arg host_ifname "$HOST_IFNAME" --arg host_mac "$host_mac" \
+        --arg cont_ifname "$CONT_IFNAME" --arg cont_mac "$cont_mac" \
+        --arg netns "$CNI_NETNS" \
+        --arg ip "$allocated_ip" --arg gw "$gateway" \
+        --argjson dns "$(jq -c '.dns // {}' <<<"$ipam_result")" \
+        '{cniVersion: $v,
+          interfaces: [
+            {name: $host_ifname, mac: $host_mac},
+            {name: $cont_ifname, mac: $cont_mac, sandbox: $netns}],
+          ips: [{address: $ip, gateway: $gw, interface: 1}],
+          routes: [{dst: "0.0.0.0/0", gw: $gw}],
+          dns: $dns}' >&3
+    log_debug "ADD ok: port $port_id $HOST_IFNAME <-> $CONT_IFNAME $allocated_ip"
+}
+
+rollback_add() {
+    local line=$1 cmd=$2
+    trap - ERR
+    log_debug "ADD failed at line $line: $cmd -- rolling back"
+    ip link del "$HOST_IFNAME" 2>/dev/null || true
+    ip link del "$TMP_IFNAME" 2>/dev/null || true
+    rm -f "$PORT_RECORD" "$PORT_RECORD.tmp"
+    ipam_del
+    cni_error 11 "ADD failed" "line $line: $cmd"
+}
+
+# ---------------------------------------------------------------------------
+# DEL -- must succeed even when some or all resources are already gone
+# ---------------------------------------------------------------------------
+cmd_del() {
+    local host_ifname=$HOST_IFNAME
+    if [ -f "$PORT_RECORD" ]; then
+        host_ifname=$(jq -r '.host_ifname // empty' "$PORT_RECORD")
+        host_ifname=${host_ifname:-$HOST_IFNAME}
+    fi
+
+    filter_cni_args
+    ipam_del
+
+    # Deleting either end of the pair removes both, and with them the /32
+    # route and the neighbour state.
+    ip link del "$host_ifname" 2>/dev/null || true
+    if [ -n "${CNI_NETNS:-}" ] && [ -e "$CNI_NETNS" ]; then
+        cexec ip link del "$CONT_IFNAME" 2>/dev/null || true
+    fi
+    rm -f "$PORT_RECORD"
+    log_debug "DEL ok: $host_ifname"
+}
+
+# ---------------------------------------------------------------------------
+# CHECK -- verify the attachment still matches what ADD built
+# ---------------------------------------------------------------------------
+cmd_check() {
+    local prev ip gateway
+    prev=$(jq -c '.prevResult // empty' <<<"$STDIN")
+    [ -z "$prev" ] && cni_error 7 "CHECK requires prevResult" "runtime did not pass prevResult"
+    ip=$(jq -r '.ips[0].address' <<<"$prev")
+    gateway=$(jq -r '.ips[0].gateway' <<<"$prev")
+
+    [ -f "$PORT_RECORD" ] || cni_error 100 "port record missing" "$PORT_RECORD"
+    ip link show "$HOST_IFNAME" >/dev/null 2>&1 ||
+        cni_error 100 "host interface missing" "$HOST_IFNAME"
+    local kind
+    kind=$(ip -d -j link show "$HOST_IFNAME" | jq -r '.[0].linkinfo.info_kind')
+    [ "$kind" = "$DEVICE" ] || cni_error 100 "host interface has wrong type" "$HOST_IFNAME is $kind, expected $DEVICE"
+    ip route show "${ip%/*}/32" dev "$HOST_IFNAME" | grep -q . ||
+        cni_error 100 "host route missing" "${ip%/*}/32 dev $HOST_IFNAME"
+    ip addr show "$GW_DEV" 2>/dev/null | grep -q "inet $gateway/32" ||
+        cni_error 100 "gateway address missing" "$gateway/32 on $GW_DEV"
+
+    cexec ip link show "$CONT_IFNAME" >/dev/null 2>&1 ||
+        cni_error 100 "container interface missing" "$CONT_IFNAME in $CNI_NETNS"
+    cexec ip -4 addr show dev "$CONT_IFNAME" | grep -q "inet $ip " ||
+        cni_error 100 "container address missing" "$ip on $CONT_IFNAME"
+    cexec ip route show default | grep -q "via $gateway" ||
+        cni_error 100 "container default route missing" "default via $gateway"
+}
+
+case "$CNI_COMMAND" in
+    ADD)   cmd_add ;;
+    DEL)   cmd_del ;;
+    CHECK) cmd_check ;;
+esac
+exit 0
