@@ -1,0 +1,13 @@
+{
+  "name": "nk_isolate",
+  "abi": 1,
+  "role": "extension",
+  "object": "nk_isolate.bpf.o",
+  "description": "drops container-to-container traffic between ports of different groups",
+  "programs": [
+    { "name": "nk_isolate_peer",    "hook": "netkit_peer", "device": "netkit", "order": "before-base" },
+    { "name": "nk_isolate_ingress", "hook": "tcx_ingress", "device": "veth",   "order": "before-base" }
+  ],
+  "maps": { "owns": ["nk_iso_groups", "nk_iso_stats"], "uses": ["nk_endpoints", "nk_ifindex"] },
+  "setup": "nk_isolate-setup"
+}

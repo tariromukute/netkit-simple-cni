@@ -23,11 +23,34 @@
 #   gatewayDevice  dummy device that holds the gateway IP (default "nkgw0")
 #   ipMasq         masquerade traffic leaving the subnet (default true)
 #   mtu            MTU for both ends of the pair (default: kernel default)
+#   datapath       "host" (default) | "bpf"   how container <-> container
+#                                               traffic is forwarded (below)
+#   bpfDir         where BPF objects, their manifests and the tools live
+#                  (default /usr/local/lib/netkit-simple-cni)
+#   bpfObject      bpf only: the base datapath object, by manifest name
+#                  (default "nk_fwd")
+#   uplink         bpf only: a NIC for container <-> wire traffic. Packets
+#                  whose route leaves through it skip the host stack both ways
+#                  (nk_ingress on its tcx ingress). One uplink per host.
+#   peerRedirect   bpf only, default true. false makes tc-ingress deliveries
+#                  use bpf_redirect() instead of bpf_redirect_peer(), which
+#                  reproduces a veth datapath without the peer redirect.
 #   logFile        append debug logs here (default: no logging)
 #
+# datapath "host": the host routes between containers -- a backlog pass into
+# the host, the FIB, netfilter's FORWARD chain, then the destination pair.
+# datapath "bpf": the base BPF object (nk_fwd) on each pair looks the
+# destination up in a map of local containers and redirects the packet to its
+# device directly. Anything that is not a local container still goes through
+# the host stack, so the gateway, the host and the internet (with NAT) work the
+# same in both. Programs are attached as pinned bpf_links by nk-load, following
+# the object's manifest; extensions can be attached in front of them by a
+# chained plugin (netkit-ext) -- see docs/extensions.md.
+#
 # Every ADD also records the container as a logical port in
-# $STATE_ROOT/<network>/ports/. That registry is what a later BPF datapath
-# and the OVS-syntax control plane key `in_port` / `output:` on.
+# $STATE_ROOT/<network>/ports/<container id>-<ifname>.json, and (bpf) in the
+# nk_ports / nk_ifindex maps. That record is the handshake with chained
+# plugins and control planes: a stable port id per attachment.
 
 set -Eeo pipefail
 
@@ -36,6 +59,8 @@ LOCK_FILE=${NETKIT_CNI_LOCK_FILE:-/run/netkit-simple-cni.lock}
 IPT="iptables -w 10"
 FWD_CHAIN=NKCNI-FORWARD
 NAT_CHAIN=NKCNI-POSTROUTING
+# bpffs pin directory shared by every bpf-datapath network on the host
+BPF_PIN=${NETKIT_CNI_BPF_PIN:-/sys/fs/bpf/netkit-simple-cni}
 
 # Anything a sub-command prints on stdout would corrupt the result the runtime
 # parses, so stdout goes to stderr for the whole run and fd 3 carries the
@@ -143,6 +168,11 @@ DEVICE=$(jq -r '.device // "netkit"' <<<"$STDIN")
 GW_DEV=$(jq -r '.gatewayDevice // "nkgw0"' <<<"$STDIN")
 IP_MASQ=$(jq -r 'if has("ipMasq") then .ipMasq else true end' <<<"$STDIN")
 MTU=$(jq -r '.mtu // empty' <<<"$STDIN")
+DATAPATH=$(jq -r '.datapath // "host"' <<<"$STDIN")
+BPF_DIR=$(jq -r '.bpfDir // "/usr/local/lib/netkit-simple-cni"' <<<"$STDIN")
+BPF_OBJECT=$(jq -r '.bpfObject // "nk_fwd"' <<<"$STDIN")
+UPLINK=$(jq -r '.uplink // empty' <<<"$STDIN")
+PEER_REDIRECT=$(jq -r 'if has("peerRedirect") then .peerRedirect else true end' <<<"$STDIN")
 CFG_SUBNET=$(jq -r '.ipam.subnet // .ipam.ranges[0][0].subnet // empty' <<<"$STDIN")
 CFG_GATEWAY=$(jq -r '.ipam.gateway // .ipam.ranges[0][0].gateway // empty' <<<"$STDIN")
 
@@ -167,6 +197,29 @@ esac
 
 [ ${#GW_DEV} -le 15 ] || cni_error 7 "gatewayDevice name too long" "'$GW_DEV' exceeds 15 characters"
 
+case "$DATAPATH" in
+    host) ;;
+    bpf)
+        # Which programs go where comes from the object's manifest
+        # ($BPF_DIR/$BPF_OBJECT.json); nk-load does the loading and attaching.
+        [[ "$BPF_OBJECT" =~ ^[A-Za-z0-9_-]+$ ]] ||
+            cni_error 7 "invalid bpfObject '$BPF_OBJECT'" "a manifest name: letters, digits, _ and -"
+        export NK_BPF_DIR="$BPF_DIR" NK_BPF_PIN="$BPF_PIN" NK_STATE="$STATE_ROOT"
+        LOADER="$BPF_DIR/nk-load"
+        OBJ_MAPS="$BPF_PIN/$BPF_OBJECT/maps"
+        # L2 frames must be re-addressed to the destination on delivery.
+        EP_FLAGS=0
+        if [ "$MODE" = l2 ]; then EP_FLAGS=1; fi
+        # NK_EP_NO_PEER: deliver with bpf_redirect(), not the peer redirect.
+        if [ "$PEER_REDIRECT" = false ]; then EP_FLAGS=$(( EP_FLAGS | 2 )); fi
+        ;;
+    *)
+        cni_error 7 "invalid datapath '$DATAPATH'" "datapath must be host or bpf" ;;
+esac
+if [ -n "$UPLINK" ] && [ "$DATAPATH" != bpf ]; then
+    cni_error 7 "uplink requires datapath bpf" "the host datapath already routes to every NIC"
+fi
+
 case "${CNI_COMMAND:-}" in
     ADD|CHECK)
         [ -n "${CNI_CONTAINERID:-}" ] && [ -n "${CNI_NETNS:-}" ] && [ -n "${CNI_IFNAME:-}" ] ||
@@ -190,7 +243,7 @@ find_ipam_bin
 
 # One lock for the whole command: ADDs from a parallel `compose up` would
 # otherwise race on the gateway device, the iptables chains and port ids.
-mkdir -p "$(dirname "$LOCK_FILE")" "$NET_STATE/ports"
+mkdir -p "$(dirname "$LOCK_FILE")"
 exec 9>"$LOCK_FILE"
 flock -w 60 9 || cni_error 11 "timed out waiting for $LOCK_FILE" "another CNI invocation holds the lock"
 
@@ -261,8 +314,12 @@ ensure_host_network() {
     # can undo it after the last container (and its port record) is gone.
     jq -n --arg subnet "$subnet" --arg gateway "$gateway" --arg gw_dev "$GW_DEV" \
         --arg mode "$MODE" --arg device "$DEVICE" --argjson ip_masq "$IP_MASQ" \
+        --arg datapath "$DATAPATH" --arg uplink "$UPLINK" --arg bpf_dir "$BPF_DIR" \
+        --arg bpf_object "$( [ "$DATAPATH" = bpf ] && echo "$BPF_OBJECT" )" \
         '{subnet: $subnet, gateway: $gateway, gateway_device: $gw_dev,
-          mode: $mode, device: $device, ip_masq: $ip_masq}' >"$NET_STATE/network.json"
+          mode: $mode, device: $device, ip_masq: $ip_masq,
+          datapath: $datapath, bpf_object: $bpf_object, uplink: $uplink,
+          bpf_dir: $bpf_dir}' >"$NET_STATE/network.json"
 }
 
 next_port_id() {
@@ -277,10 +334,92 @@ ipam_del() {
 }
 
 # ---------------------------------------------------------------------------
+# bpf datapath
+# ---------------------------------------------------------------------------
+# The endpoint map is keyed by IPv4 (network byte order) and holds, as raw
+# bytes, struct nk_endpoint from bpf/nk_fwd.bpf.c:
+#   ifindex (LE u32) | mac[6] | host_mac[6] | port_id (LE u32) | flags (LE u32)
+le32_hex() {
+    printf '%02x %02x %02x %02x' $(($1 & 255)) $((($1 >> 8) & 255)) \
+        $((($1 >> 16) & 255)) $((($1 >> 24) & 255))
+}
+
+ip_hex() {
+    local IFS=. a b c d
+    read -r a b c d <<<"$1"
+    printf '%02x %02x %02x %02x' "$a" "$b" "$c" "$d"
+}
+
+# Load and pin the base object once per host (nk-load checks its ABI version
+# and refuses a different build of an object that is already loaded).
+ensure_bpf() {
+    local out
+    command -v bpftool >/dev/null || cni_error 7 "bpftool not found" "datapath bpf needs bpftool"
+    [ -x "$LOADER" ] && [ -x "$BPF_DIR/nk-attach" ] ||
+        cni_error 7 "nk-load / nk-attach not found" "in $BPF_DIR (make install builds them)"
+    [ "$(jq -r '.role // empty' "$BPF_DIR/$BPF_OBJECT.json" 2>/dev/null)" = base ] ||
+        cni_error 7 "'$BPF_OBJECT' is not a base datapath object" "$BPF_DIR/$BPF_OBJECT.json must declare \"role\": \"base\""
+    out=$("$LOADER" ensure "$BPF_OBJECT" 2>&1) || cni_error 11 "loading $BPF_OBJECT failed" "$out"
+}
+
+loader() {   # run nk-load; any failure becomes a CNI error
+    local out
+    out=$("$LOADER" "$@" 2>&1) || cni_error 11 "nk-load $1 failed" "$out"
+}
+
+# nk_ports value: ifindex | addr | mac[6] | host_mac[6] | net_id | flags
+# (nk_abi.h). net_id is the first 4 bytes of the network name's SHA-256.
+net_id_hex() {
+    printf %s "$NETWORK_NAME" | sha256sum | cut -c1-8 | sed 's/../& /g'
+}
+
+port_flags() {
+    local f=$EP_FLAGS
+    if [ "$DEVICE" = veth ]; then f=$(( f | 4 )); fi   # NK_EP_VETH
+    echo "$f"
+}
+
+endpoint_put() {   # ip ifindex container_mac host_mac port_id
+    local cmac=${3//:/ } hmac=${4//:/ }
+    bpftool map update pinned "$OBJ_MAPS/nk_endpoints" key hex $(ip_hex "$1") \
+        value hex $(le32_hex "$2") $cmac $hmac $(le32_hex "$5") $(le32_hex "$EP_FLAGS")
+    bpftool map update pinned "$OBJ_MAPS/nk_ports" key hex $(le32_hex "$5") \
+        value hex $(le32_hex "$2") $(ip_hex "$1") $cmac $hmac $(net_id_hex) $(le32_hex "$(port_flags)")
+    bpftool map update pinned "$OBJ_MAPS/nk_ifindex" key hex $(le32_hex "$2") value hex $(le32_hex "$5")
+}
+
+endpoint_del() {   # ip port_id ifindex [maps_dir] -- absent entries and maps are fine
+    local maps=${4:-$OBJ_MAPS}
+    [ -d "$maps" ] || return 0
+    if [ -n "$1" ]; then bpftool map delete pinned "$maps/nk_endpoints" key hex $(ip_hex "$1") 2>/dev/null || true; fi
+    if [ -n "$2" ]; then bpftool map delete pinned "$maps/nk_ports" key hex $(le32_hex "$2") 2>/dev/null || true; fi
+    if [ -n "$3" ]; then bpftool map delete pinned "$maps/nk_ifindex" key hex $(le32_hex "$3") 2>/dev/null || true; fi
+    return 0
+}
+
+# Point the datapath at the uplink NIC (nk_config) and attach the object's
+# uplink programs to it, once per host. A second, different uplink is refused.
+ensure_uplink() {
+    local ifindex current
+    ifindex=$(cat "/sys/class/net/$UPLINK/ifindex" 2>/dev/null) ||
+        cni_error 7 "uplink device not found" "$UPLINK"
+    current=$(bpftool map lookup pinned "$OBJ_MAPS/nk_config" key hex 00 00 00 00 -j |
+              jq -r '(.formatted.value.uplink_ifindex // empty)')
+    if [ -n "$current" ] && [ "$current" != 0 ] && [ "$current" != "$ifindex" ]; then
+        cni_error 11 "a different uplink is already configured" \
+            "ifindex $current is the uplink on this host; one uplink per host"
+    fi
+    bpftool map update pinned "$OBJ_MAPS/nk_config" key hex 00 00 00 00 \
+        value hex $(le32_hex "$ifindex") $(le32_hex 0)
+    loader attach "$BPF_OBJECT" uplink "$UPLINK"
+}
+
+# ---------------------------------------------------------------------------
 # ADD
 # ---------------------------------------------------------------------------
 cmd_add() {
     filter_cni_args
+    mkdir -p "$NET_STATE/ports"   # only ADD creates state; DEL and CHECK never do
 
     local ipam_result allocated_ip gateway subnet
     if ! ipam_result=$(CNI_COMMAND=ADD "$IPAM_BIN" <<<"$STDIN"); then
@@ -295,12 +434,15 @@ cmd_add() {
     fi
     subnet=$(network_of "$allocated_ip")
     local ip=${allocated_ip%/*}
+    ROLLBACK_IP=$ip
     log_debug "allocated $allocated_ip gateway $gateway subnet $subnet static=${STATIC_IP:-no}"
 
     # From here on, a failure must not leak the link or the lease.
     trap 'rollback_add "$LINENO" "$BASH_COMMAND"' ERR
 
     ensure_host_network "$subnet" "$gateway"
+    if [ "$DATAPATH" = bpf ]; then ensure_bpf; fi
+    if [ -n "$UPLINK" ]; then ensure_uplink; fi
 
     # A retried ADD, or a crashed earlier attempt, can leave links behind.
     ip link del "$HOST_IFNAME" 2>/dev/null || true
@@ -354,6 +496,14 @@ cmd_add() {
         port_id=$(next_port_id)
     fi
 
+    if [ "$DATAPATH" = bpf ]; then
+        # Programs first, endpoint second: until the endpoint exists, traffic
+        # to this container still takes the host path and works.
+        ROLLBACK_PORT=$port_id; ROLLBACK_IFINDEX=$host_ifindex
+        loader attach "$BPF_OBJECT" "$DEVICE" "$HOST_IFNAME"
+        endpoint_put "$ip" "$host_ifindex" "$cont_mac" "$host_mac" "$port_id"
+    fi
+
     jq -n \
         --argjson port_id "$port_id" \
         --arg network "$NETWORK_NAME" \
@@ -362,6 +512,8 @@ cmd_add() {
         --arg netns "$CNI_NETNS" \
         --arg device "$DEVICE" \
         --arg mode "$MODE" \
+        --arg datapath "$DATAPATH" \
+        --arg bpf_object "$( [ "$DATAPATH" = bpf ] && echo "$BPF_OBJECT" )" \
         --arg host_ifname "$HOST_IFNAME" \
         --argjson host_ifindex "$host_ifindex" \
         --arg host_mac "$host_mac" \
@@ -374,6 +526,7 @@ cmd_add() {
         --arg created "$(date -Iseconds)" \
         '{port_id: $port_id, network: $network, container_id: $container_id,
           cni_ifname: $cni_ifname, netns: $netns, device: $device, mode: $mode,
+          datapath: $datapath, bpf_object: $bpf_object,
           host_ifname: $host_ifname, host_ifindex: $host_ifindex, host_mac: $host_mac,
           container_ifname: $container_ifname, container_ifindex: $container_ifindex,
           container_mac: $container_mac, ip: $ip, gateway: $gateway,
@@ -403,6 +556,10 @@ rollback_add() {
     local line=$1 cmd=$2
     trap - ERR
     log_debug "ADD failed at line $line: $cmd -- rolling back"
+    if [ "$DATAPATH" = bpf ]; then
+        endpoint_del "${ROLLBACK_IP:-}" "${ROLLBACK_PORT:-}" "${ROLLBACK_IFINDEX:-}"
+        "$LOADER" detach "$BPF_OBJECT" "$HOST_IFNAME" --no-wait 2>/dev/null || true
+    fi
     ip link del "$HOST_IFNAME" 2>/dev/null || true
     ip link del "$TMP_IFNAME" 2>/dev/null || true
     rm -f "$PORT_RECORD" "$PORT_RECORD.tmp"
@@ -414,10 +571,30 @@ rollback_add() {
 # DEL -- must succeed even when some or all resources are already gone
 # ---------------------------------------------------------------------------
 cmd_del() {
-    local host_ifname=$HOST_IFNAME
+    local host_ifname=$HOST_IFNAME ep_ip="" ep_port="" ep_ifindex="" obj=""
     if [ -f "$PORT_RECORD" ]; then
         host_ifname=$(jq -r '.host_ifname // empty' "$PORT_RECORD")
         host_ifname=${host_ifname:-$HOST_IFNAME}
+        if [ "$(jq -r '.datapath // "host"' "$PORT_RECORD")" = bpf ]; then
+            ep_ip=$(jq -r '.ip' "$PORT_RECORD" | cut -d/ -f1)
+            ep_port=$(jq -r '.port_id' "$PORT_RECORD")
+            ep_ifindex=$(jq -r '.host_ifindex' "$PORT_RECORD")
+            obj=$(jq -r '.bpf_object // empty' "$PORT_RECORD")
+            obj=${obj:-nk_fwd}
+        fi
+    elif [ "$DATAPATH" = bpf ]; then
+        ep_ip=$(jq -r '.prevResult.ips[0].address // empty' <<<"$STDIN" | cut -d/ -f1)
+        obj=$BPF_OBJECT
+    fi
+
+    # The endpoint goes before the link, so no packet is ever redirected to
+    # an ifindex that no longer exists -- or, once the IP is reused, to the
+    # wrong container. The pair's links are unpinned; deleting the pair below
+    # detaches them in any case.
+    if [ -n "$obj" ]; then
+        endpoint_del "$ep_ip" "$ep_port" "$ep_ifindex" "$BPF_PIN/$obj/maps"
+        NK_BPF_DIR="$BPF_DIR" NK_BPF_PIN="$BPF_PIN" NK_STATE="$STATE_ROOT" \
+            "$BPF_DIR/nk-load" detach "$obj" "$host_ifname" --no-wait 2>/dev/null || true
     fi
 
     filter_cni_args
@@ -460,6 +637,30 @@ cmd_check() {
         cni_error 100 "container address missing" "$ip on $CONT_IFNAME"
     cexec ip route show default | grep -q "via $gateway" ||
         cni_error 100 "container default route missing" "default via $gateway"
+
+    if [ "$DATAPATH" = bpf ]; then
+        local port_id pin entry f hook prog pid
+        port_id=$(jq -r '.port_id' "$PORT_RECORD")
+        bpftool map lookup pinned "$OBJ_MAPS/nk_endpoints" key hex $(ip_hex "${ip%/*}") >/dev/null 2>&1 ||
+            cni_error 100 "bpf endpoint missing" "${ip%/*} not in $OBJ_MAPS/nk_endpoints"
+        bpftool map lookup pinned "$OBJ_MAPS/nk_ports" key hex $(le32_hex "$port_id") >/dev/null 2>&1 ||
+            cni_error 100 "bpf port missing" "port $port_id not in $OBJ_MAPS/nk_ports"
+        # Every program the manifest puts on this kind of device must be
+        # linked (pin present) and attached (on the hook).
+        pin="$BPF_PIN/$BPF_OBJECT"
+        for entry in $(jq -c --arg k "$DEVICE" '.programs[] | select(.device == $k) | [.name, .hook]' "$BPF_DIR/$BPF_OBJECT.json"); do
+            prog=$(jq -r '.[0]' <<<"$entry"); hook=$(jq -r '.[1]' <<<"$entry")
+            f="$pin/links/$HOST_IFNAME@$hook@$prog"
+            [ -e "$f" ] || cni_error 100 "bpf link missing" "$f"
+            pid=$(bpftool prog show pinned "$pin/progs/$prog" -j | jq -r .id)
+            "$BPF_DIR/nk-attach" query "$HOST_IFNAME" "$hook" | grep -qx "$pid" ||
+                cni_error 100 "bpf program not attached" "$prog on $hook of $HOST_IFNAME"
+        done
+        if [ -n "$UPLINK" ]; then
+            ls "$pin/links/$UPLINK"@* >/dev/null 2>&1 ||
+                cni_error 100 "bpf program not attached to the uplink" "no link of $BPF_OBJECT on $UPLINK"
+        fi
+    fi
 }
 
 case "$CNI_COMMAND" in

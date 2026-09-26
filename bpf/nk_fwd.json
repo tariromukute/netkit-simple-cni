@@ -1,0 +1,16 @@
+{
+  "name": "nk_fwd",
+  "abi": 1,
+  "role": "base",
+  "object": "nk_fwd.bpf.o",
+  "description": "netkit-simple-cni base datapath: forwards between local containers, and to/from the uplink",
+  "programs": [
+    { "name": "nk_peer",    "hook": "netkit_peer", "device": "netkit", "order": "last" },
+    { "name": "nk_ingress", "hook": "tcx_ingress", "device": "veth",   "order": "last" },
+    { "name": "nk_ingress", "hook": "tcx_ingress", "device": "uplink", "order": "last" }
+  ],
+  "maps": {
+    "owns": ["nk_endpoints", "nk_ports", "nk_ifindex", "nk_config", "nk_stats"],
+    "uses": []
+  }
+}

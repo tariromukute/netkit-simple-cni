@@ -1,0 +1,12 @@
+{
+  "name": "nk_null",
+  "abi": 1,
+  "role": "extension",
+  "object": "nk_null.bpf.o",
+  "description": "does nothing: measures the cost of the extension point",
+  "programs": [
+    { "name": "nk_null_peer",    "hook": "netkit_peer", "device": "netkit", "order": "before-base" },
+    { "name": "nk_null_ingress", "hook": "tcx_ingress", "device": "veth",   "order": "before-base" }
+  ],
+  "maps": { "owns": [], "uses": [] }
+}

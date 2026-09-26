@@ -30,6 +30,43 @@ done
 scripts/host-teardown.sh netkit-network
 ```
 
+## The same with the bpf datapath
+
+Run `make build` first, then repeat the steps above with a bpf config and point
+the plugin at `build/`:
+
+```bash
+CONF=$(jq -c '.plugins[0] + {cniVersion: .cniVersion, name: .name, bpfDir: "'$PWD'/build"}' examples/netkit-bpf.conflist)
+# ... ADD demo-a and demo-b as above, then:
+nstat -n; ip netns exec demo-a ping -c 100 -i 0.01 "$B" >/dev/null; nstat -az IpForwDatagrams   # stays 0
+bpftool map dump pinned /sys/fs/bpf/netkit-simple-cni/nk_fwd/maps/nk_endpoints
+```
+
+Tear down with `scripts/host-teardown.sh netkit-bpf-network`, which also unpins
+the programs once no bpf network is left.
+
+## Adding an extension
+
+A runtime runs the conflist's plugins in order and feeds each the previous
+result. By hand, that is netkit-simple-cni, then `netkit-ext` with its
+output as `prevResult`:
+
+```bash
+EXT='{"cniVersion":"1.0.0","name":"netkit-bpf-network","type":"netkit-ext","bpfDir":"'$PWD'/build","extensions":["nk_isolate"]}'
+for ns in demo-a demo-b; do
+  group=$([ $ns = demo-a ] && echo 1 || echo 2)
+  export CNI_COMMAND=ADD CNI_CONTAINERID=$ns CNI_NETNS=/var/run/netns/$ns CNI_IFNAME=eth0 \
+         CNI_ARGS="IgnoreUnknown=1;NK_ISOLATE_GROUP=$group"
+  R=$(pkg/netkit-simple-cni <<<"$CONF")
+  pkg/netkit-ext <<<"$(jq -c --argjson p "$R" '. + {prevResult: $p}' <<<"$EXT")" >/dev/null
+done
+unset CNI_COMMAND CNI_CONTAINERID CNI_NETNS CNI_IFNAME CNI_ARGS
+ip netns exec demo-a ping -c 2 -W 1 "$B"      # blocked: groups 1 and 2
+ls /sys/fs/bpf/netkit-simple-cni/*/links/      # nk_fwd and nk_isolate links per pair
+```
+
+For DEL, run `netkit-ext` first, then netkit-simple-cni.
+
 DNS inside a bare netns uses the host's `/etc/resolv.conf`; if that points at
 `127.0.0.53` (systemd-resolved), create `/etc/netns/<name>/resolv.conf` with a
 reachable resolver. Containers started by nerdctl are not affected.

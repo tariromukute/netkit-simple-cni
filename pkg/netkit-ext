@@ -1,0 +1,180 @@
+#!/bin/bash
+# /opt/cni/bin/netkit-ext
+#
+# A chained CNI plugin that attaches BPF extensions to a container attached by
+# netkit-simple-cni with "datapath": "bpf". It must come after
+# netkit-simple-cni in the conflist:
+#
+#   "plugins": [
+#     { "type": "netkit-simple-cni", "datapath": "bpf", ... },
+#     { "type": "netkit-ext", "extensions": ["nk_isolate"], "isolate": {"group": 1} }
+#   ]
+#
+# For each extension (by manifest name, in order) it loads and pins the object
+# once per host, bound to the network's base object maps; attaches its
+# programs to this container's pair (in front of the base program, as the
+# manifest says); and runs the extension's setup hook, if it has one, with the
+# plugin config on stdin. DEL does the reverse, in reverse order, before
+# netkit-simple-cni removes the pair. It never touches IPAM, routes or the
+# base datapath, and returns prevResult unchanged.
+#
+# Config keys:
+#   extensions   list of extension manifest names (required)
+#   bpfDir       where objects and manifests live (default /usr/local/lib/netkit-simple-cni)
+#   logFile      append debug logs here
+#   anything else is passed to the extensions' setup hooks (on stdin)
+#
+# The handshake with netkit-simple-cni is its port record,
+#   /var/lib/cni/netkit-simple-cni/<network>/ports/<container id>-<ifname>.json,
+# which holds the port id, the host-side device and the base object.
+
+set -Eeo pipefail
+
+STATE_ROOT=${NETKIT_CNI_STATE_ROOT:-/var/lib/cni/netkit-simple-cni}
+LOCK_FILE=${NETKIT_CNI_LOCK_FILE:-/run/netkit-simple-cni.lock}
+BPF_PIN=${NETKIT_CNI_BPF_PIN:-/sys/fs/bpf/netkit-simple-cni}
+
+exec 3>&1 1>&2
+
+log_debug() {
+    [ -z "${LOG_FILE:-}" ] && return 0
+    printf '%s [netkit-ext %s] %s\n' "$(date -Iseconds)" "${CNI_COMMAND:-?}" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+cni_error() {
+    log_debug "ERROR code=$1 msg=$2 details=${3:-}"
+    [ "$BASH_SUBSHELL" -gt 0 ] && exit 1
+    jq -cn --arg v "${CNI_VERSION:-1.0.0}" --argjson c "$1" --arg m "$2" --arg d "${3:-}" \
+        '{cniVersion: $v, code: $c, msg: $m, details: $d}' >&3
+    exit 1
+}
+trap '[ "$BASH_SUBSHELL" -gt 0 ] && exit 1; cni_error 999 "unexpected failure" "line $LINENO: $BASH_COMMAND"' ERR
+
+command -v jq >/dev/null 2>&1 || { echo '{"code":999,"msg":"jq not found"}' >&3; exit 1; }
+STDIN=$(cat)
+
+if [ "${CNI_COMMAND:-}" = VERSION ]; then
+    echo '{"cniVersion": "1.0.0", "supportedVersions": ["0.4.0", "1.0.0"]}' >&3
+    exit 0
+fi
+
+LOG_FILE=$(jq -r '.logFile // empty' <<<"$STDIN")
+CNI_VERSION=$(jq -r '.cniVersion // "1.0.0"' <<<"$STDIN")
+NETWORK_NAME=$(jq -r '.name // empty' <<<"$STDIN")
+BPF_DIR=$(jq -r '.bpfDir // "/usr/local/lib/netkit-simple-cni"' <<<"$STDIN")
+mapfile -t EXTENSIONS < <(jq -r '.extensions[]? // empty' <<<"$STDIN")
+export NK_BPF_DIR="$BPF_DIR" NK_BPF_PIN="$BPF_PIN" NK_STATE="$STATE_ROOT"
+LOADER="$BPF_DIR/nk-load"
+
+[ -n "$NETWORK_NAME" ] || cni_error 7 "missing network name" "config must set .name"
+[ ${#EXTENSIONS[@]} -gt 0 ] || cni_error 7 "no extensions listed" "set \"extensions\": [\"<manifest name>\", ...]"
+for e in "${EXTENSIONS[@]}"; do
+    [[ "$e" =~ ^[A-Za-z0-9_-]+$ ]] || cni_error 7 "invalid extension name '$e'" "a manifest name"
+done
+case "${CNI_COMMAND:-}" in
+    ADD|DEL|CHECK) [ -n "${CNI_CONTAINERID:-}" ] && [ -n "${CNI_IFNAME:-}" ] ||
+        cni_error 4 "missing required environment variables" "needs CNI_CONTAINERID and CNI_IFNAME" ;;
+    *) cni_error 4 "unknown CNI_COMMAND '${CNI_COMMAND:-}'" "supported: ADD, DEL, CHECK, VERSION" ;;
+esac
+
+PORT_RECORD="$STATE_ROOT/$NETWORK_NAME/ports/${CNI_CONTAINERID}-${CNI_IFNAME}.json"
+EXT_RECORD="$STATE_ROOT/$NETWORK_NAME/ext/${CNI_CONTAINERID}-${CNI_IFNAME}.json"
+
+mkdir -p "$(dirname "$LOCK_FILE")"
+exec 9>"$LOCK_FILE"
+flock -w 60 9 || cni_error 11 "timed out waiting for $LOCK_FILE" "another CNI invocation holds the lock"
+
+run_loader() {
+    local out
+    out=$("$LOADER" "$@" 2>&1) || cni_error 11 "nk-load $1 failed" "$out"
+}
+
+run_setup() {   # <extension> <command>
+    local out
+    out=$(NK_PORT_ID="$PORT_ID" NK_HOST_IFNAME="$HOST_IFNAME" NK_DEVICE="$DEVICE" \
+          NK_NETWORK="$NETWORK_NAME" NK_BASE="$BASE" "$LOADER" setup "$1" "$2" <<<"$STDIN" 2>&1) ||
+        cni_error 11 "setup hook of $1 failed ($2)" "$out"
+}
+
+load_port() {   # fills PORT_ID HOST_IFNAME DEVICE BASE from a port record
+    PORT_ID=$(jq -r '.port_id' "$1"); HOST_IFNAME=$(jq -r '.host_ifname' "$1")
+    DEVICE=$(jq -r '.device' "$1"); BASE=$(jq -r '.bpf_object // empty' "$1")
+}
+
+cmd_add() {
+    local prev
+    prev=$(jq -c '.prevResult // empty' <<<"$STDIN")
+    [ -n "$prev" ] || cni_error 7 "netkit-ext must be chained" "no prevResult: put netkit-simple-cni before it in the conflist"
+    [ -f "$PORT_RECORD" ] || cni_error 7 "no netkit-simple-cni port for this container" "$PORT_RECORD"
+    [ "$(jq -r '.datapath' "$PORT_RECORD")" = bpf ] ||
+        cni_error 7 "extensions need \"datapath\": \"bpf\"" "network $NETWORK_NAME uses the host datapath"
+    load_port "$PORT_RECORD"
+    [ -n "$BASE" ] || cni_error 7 "port record has no bpf_object" "$PORT_RECORD"
+
+    local e done_list=()
+    for e in "${EXTENSIONS[@]}"; do
+        run_loader ensure "$e" --base "$BASE"
+        run_loader attach "$e" "$DEVICE" "$HOST_IFNAME" --base "$BASE"
+        run_setup "$e" ADD
+        done_list+=("$e")
+        log_debug "attached $e to $HOST_IFNAME (port $PORT_ID)"
+    done
+    mkdir -p "$(dirname "$EXT_RECORD")"
+    jq -n --argjson port_id "$PORT_ID" --arg host_ifname "$HOST_IFNAME" --arg device "$DEVICE" \
+          --arg base "$BASE" --args '{port_id: $port_id, host_ifname: $host_ifname, device: $device,
+                                      base: $base, extensions: $ARGS.positional}' "${done_list[@]}" \
+        >"$EXT_RECORD"
+    jq -c --arg v "$CNI_VERSION" '.prevResult + {cniVersion: $v}' <<<"$STDIN" >&3
+}
+
+cmd_del() {
+    local rec=$EXT_RECORD e i
+    if [ -f "$rec" ]; then
+        load_port "$rec"; BASE=$(jq -r '.base' "$rec")
+        mapfile -t EXTENSIONS < <(jq -r '.extensions[]' "$rec")
+    elif [ -f "$PORT_RECORD" ]; then
+        load_port "$PORT_RECORD"
+    else
+        return 0                            # nothing was set up, or already gone
+    fi
+    for (( i=${#EXTENSIONS[@]}-1; i>=0; i-- )); do
+        e=${EXTENSIONS[$i]}
+        NK_PORT_ID="$PORT_ID" NK_HOST_IFNAME="$HOST_IFNAME" NK_DEVICE="$DEVICE" NK_NETWORK="$NETWORK_NAME" \
+            NK_BASE="$BASE" "$LOADER" setup "$e" DEL <<<"$STDIN" >/dev/null 2>&1 || true
+        "$LOADER" detach "$e" "$HOST_IFNAME" --no-wait >/dev/null 2>&1 || true
+    done
+    rm -f "$rec"
+}
+
+cmd_check() {
+    [ -f "$EXT_RECORD" ] || cni_error 100 "no extension record" "$EXT_RECORD"
+    load_port "$EXT_RECORD"; BASE=$(jq -r '.base' "$EXT_RECORD")
+    local e entry prog hook order f pid base_pid pos_e pos_b ids
+    for e in "${EXTENSIONS[@]}"; do
+        for entry in $(jq -c --arg k "$DEVICE" '.programs[] | select(.device == $k) | [.name, .hook, (.order // "last")]' "$BPF_DIR/$e.json"); do
+            prog=$(jq -r '.[0]' <<<"$entry"); hook=$(jq -r '.[1]' <<<"$entry"); order=$(jq -r '.[2]' <<<"$entry")
+            f="$BPF_PIN/$e/links/$HOST_IFNAME@$hook@$prog"
+            [ -e "$f" ] || cni_error 100 "extension link missing" "$f"
+            pid=$(bpftool prog show pinned "$BPF_PIN/$e/progs/$prog" -j | jq -r .id)
+            ids=$("$BPF_DIR/nk-attach" query "$HOST_IFNAME" "$hook")
+            pos_e=$(grep -nx "$pid" <<<"$ids" | cut -d: -f1)
+            [ -n "$pos_e" ] || cni_error 100 "extension not attached" "$e/$prog on $hook of $HOST_IFNAME"
+            # Ordered before the base: it must still run before it on this hook.
+            [ "$order" = last ] && continue
+            for base_pid in $(for b in "$BPF_PIN/$BASE/progs"/*; do bpftool prog show pinned "$b" -j | jq -r .id; done); do
+                pos_b=$(grep -nx "$base_pid" <<<"$ids" | cut -d: -f1 || true)
+                if [ -n "$pos_b" ] && [ "$pos_b" -lt "$pos_e" ]; then
+                    cni_error 100 "extension runs after the base datapath" "$e/$prog on $hook of $HOST_IFNAME"
+                fi
+            done
+        done
+        run_setup "$e" CHECK
+    done
+}
+
+case "$CNI_COMMAND" in
+    ADD)   cmd_add ;;
+    DEL)   cmd_del ;;
+    CHECK) cmd_check ;;
+esac
+exit 0

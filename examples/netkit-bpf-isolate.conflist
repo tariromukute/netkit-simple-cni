@@ -1,0 +1,25 @@
+{
+  "cniVersion": "1.0.0",
+  "name": "netkit-bpf-isolate-network",
+  "plugins": [
+    {
+      "type": "netkit-simple-cni",
+      "mode": "l3",
+      "device": "netkit",
+      "datapath": "bpf",
+      "gatewayDevice": "nkgw0",
+      "ipMasq": true,
+      "ipam": {
+        "type": "host-local",
+        "subnet": "10.67.0.0/16",
+        "gateway": "10.67.0.1",
+        "routes": [{ "dst": "0.0.0.0/0" }]
+      }
+    },
+    {
+      "type": "netkit-ext",
+      "extensions": ["nk_isolate"],
+      "isolate": { "group": 1 }
+    }
+  ]
+}

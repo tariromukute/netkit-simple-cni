@@ -1,0 +1,184 @@
+#!/bin/bash
+# nk-load: load, pin and attach netkit-simple-cni BPF objects from their manifests.
+#
+#   nk-load ensure <object> [--base <base>]
+#       Load and pin <object> once per host: <pin root>/<object>/{progs,maps,links}.
+#       Checks the manifest's ABI version, and refuses a different build of an
+#       object that is already loaded. An extension's "uses" maps are bound to
+#       the pinned maps of <base>, so it reads the live tables.
+#   nk-load attach <object> <netkit|veth|uplink> <dev> [--base <base>]
+#       Attach <object>'s programs for that device kind to <dev> as pinned
+#       bpf_links, ordered as the manifest says ("last", "first", or
+#       "before-base": directly before <base>'s program on the same hook).
+#   nk-load detach <object> <dev> [--no-wait]
+#       Unpin <object>'s links on <dev> and wait for the hooks to clear (link
+#       release is deferred by a few ms). --no-wait when <dev> is being deleted.
+#   nk-load setup <object> <ADD|DEL|CHECK>
+#       Run the manifest's optional setup hook, with stdin passed through and
+#       NK_* variables in the environment (see docs/extensions.md).
+#   nk-load unload-all
+#       Remove every pinned object and its recorded hash.
+#
+# Environment:
+#   NK_BPF_DIR  objects, manifests and hooks (default /usr/local/lib/netkit-simple-cni)
+#   NK_BPF_PIN  pin root on bpffs            (default /sys/fs/bpf/netkit-simple-cni)
+#   NK_STATE    CNI state directory, where object hashes are recorded
+#               (default /var/lib/cni/netkit-simple-cni)
+#
+# Errors go to stderr with a non-zero exit; the CNI plugins turn them into CNI
+# errors. Callers serialise through the CNI's lock.
+
+set -Eeo pipefail
+
+NK_ABI=1
+NK_BPF_DIR=${NK_BPF_DIR:-/usr/local/lib/netkit-simple-cni}
+NK_BPF_PIN=${NK_BPF_PIN:-/sys/fs/bpf/netkit-simple-cni}
+NK_STATE=${NK_STATE:-/var/lib/cni/netkit-simple-cni}
+ATTACH="$NK_BPF_DIR/nk-attach"
+
+err() { echo "nk-load: $*" >&2; exit 1; }
+
+manifest_of() {
+    local m="$NK_BPF_DIR/$1.json"
+    [ -f "$m" ] || err "no manifest for '$1' ($m)"
+    echo "$m"
+}
+
+hash_file() { echo "$NK_STATE/bpf/$(basename "$NK_BPF_PIN")-$1.sha256"; }
+
+# "<sha of object+manifest> <base or ->"
+fingerprint() {
+    local m obj
+    m=$(manifest_of "$1"); obj="$NK_BPF_DIR/$(jq -r .object "$m")"
+    [ -f "$obj" ] || err "object for '$1' not found ($obj)"
+    echo "$(cat "$obj" "$m" | sha256sum | cut -d' ' -f1) ${2:--}"
+}
+
+prog_id() { bpftool prog show pinned "$1" -j 2>/dev/null | jq -r '.id // empty'; }
+
+cmd_ensure() {
+    local name=$1 base=${2:-} m abi role pin hf want first_prog
+    m=$(manifest_of "$name")
+    abi=$(jq -r '.abi // empty' "$m")
+    [ "$abi" = "$NK_ABI" ] || err "'$name' targets ABI '${abi:-none}'; this CNI implements ABI $NK_ABI"
+    role=$(jq -r '.role // "extension"' "$m")
+    if [ "$role" = base ]; then base=""; else
+        [ -n "$base" ] || err "extension '$name' needs --base"
+        [ -d "$NK_BPF_PIN/$base/maps" ] || err "base '$base' is not loaded"
+    fi
+    pin="$NK_BPF_PIN/$name"; hf=$(hash_file "$name")
+    want=$(fingerprint "$name" "$base")
+    first_prog=$(jq -r '.programs[0].name' "$m")
+    if [ -f "$hf" ] && [ -e "$pin/progs/$first_prog" ]; then
+        [ "$(cat "$hf")" = "$want" ] && { echo "$pin"; return 0; }
+        err "a different build of '$name' (or one bound to another base) is loaded; tear down its networks first"
+    fi
+    mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
+    rm -rf "$pin"
+    mkdir -p "$pin/links" "$(dirname "$hf")"
+    local -a binds=()
+    local map
+    for map in $(jq -r '.maps.uses[]?' "$m"); do
+        [ -e "$NK_BPF_PIN/$base/maps/$map" ] || err "'$name' uses map '$map', which base '$base' does not provide"
+        binds+=(map name "$map" pinned "$NK_BPF_PIN/$base/maps/$map")
+    done
+    bpftool prog loadall "$NK_BPF_DIR/$(jq -r .object "$m")" "$pin/progs" "${binds[@]}" pinmaps "$pin/maps" ||
+        err "loading '$name' failed"
+    echo "$want" >"$hf"
+    echo "$pin"
+}
+
+link_pin() { echo "$NK_BPF_PIN/$1/links/$2@$3@$4"; }   # object dev hook prog ("." is reserved on bpffs)
+
+cmd_attach() {
+    local name=$1 kind=$2 dev=$3 base=${4:-} m pin entries
+    m=$(manifest_of "$name"); pin="$NK_BPF_PIN/$name"
+    [ -d "$pin/progs" ] || err "'$name' is not loaded"
+    entries=$(jq -c --arg k "$kind" '.programs[] | select(.device == $k)' "$m")
+    [ -n "$entries" ] || return 0              # nothing for this kind of device
+    local e pname hook order bname bid
+    while read -r e; do
+        pname=$(jq -r .name <<<"$e"); hook=$(jq -r .hook <<<"$e"); order=$(jq -r '.order // "last"' <<<"$e")
+        local -a how=()
+        case "$order" in
+            last)  how=(--last) ;;
+            first) how=(--first) ;;
+            before-base)
+                [ -n "$base" ] || err "'$name' orders before-base but no --base given"
+                bname=$(jq -r --arg k "$kind" --arg h "$hook" \
+                        '.programs[] | select(.device == $k and .hook == $h) | .name' "$(manifest_of "$base")" | head -1)
+                bid=""
+                [ -n "$bname" ] && bid=$(prog_id "$NK_BPF_PIN/$base/progs/$bname")
+                if [ -n "$bid" ] && "$ATTACH" query "$dev" "$hook" | grep -qx "$bid"; then
+                    how=(--before "$bid")
+                else
+                    how=(--first)                  # base not on this hook: first is equivalent
+                fi ;;
+            *) err "'$name': unknown order '$order'" ;;
+        esac
+        "$ATTACH" link "$pin/progs/$pname" "$dev" "$hook" "$(link_pin "$name" "$dev" "$hook" "$pname")" "${how[@]}" ||
+            err "attaching $name/$pname to $hook of $dev failed"
+    done <<<"$entries"
+}
+
+cmd_detach() {
+    local name=$1 dev=$2 nowait=${3:-} pin="$NK_BPF_PIN/$1" f hook ids pid
+    [ -d "$pin/links" ] || return 0
+    local -a hooks=()
+    for f in "$pin/links/$dev"@*; do
+        [ -e "$f" ] || continue
+        hook=$(basename "$f"); hook=${hook#"$dev"@}; hooks+=("${hook%%@*}")
+        rm -f "$f"
+    done
+    [ "$nowait" = --no-wait ] || [ ${#hooks[@]} -eq 0 ] && return 0
+    [ -e "/sys/class/net/$dev" ] || return 0
+    # Link release is deferred; wait (up to ~2 s) until none of this object's
+    # programs is left on the hooks we unpinned.
+    ids=$(for f in "$pin/progs"/*; do prog_id "$f"; done)
+    for _ in $(seq 1 40); do
+        local busy=0
+        for hook in "${hooks[@]}"; do
+            for pid in $("$ATTACH" query "$dev" "$hook" 2>/dev/null); do
+                grep -qx "$pid" <<<"$ids" && busy=1
+            done
+        done
+        [ "$busy" = 0 ] && return 0
+        sleep 0.05
+    done
+    err "programs of '$name' still attached to $dev after unpinning"
+}
+
+cmd_setup() {
+    local name=$1 command=$2 m hook
+    m=$(manifest_of "$name")
+    hook=$(jq -r '.setup // empty' "$m")
+    [ -n "$hook" ] || { cat >/dev/null; return 0; }
+    [ -x "$NK_BPF_DIR/$hook" ] || err "setup hook '$hook' of '$name' not found or not executable"
+    NK_COMMAND=$command NK_PIN="$NK_BPF_PIN/$name" NK_BPF_PIN="$NK_BPF_PIN" "$NK_BPF_DIR/$hook"
+}
+
+cmd_unload_all() {
+    rm -rf "$NK_BPF_PIN"
+    rm -f "$NK_STATE/bpf/$(basename "$NK_BPF_PIN")"-*.sha256
+    rmdir "$NK_STATE/bpf" 2>/dev/null || true
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+    ensure)
+        [ $# -ge 1 ] || err "usage: ensure <object> [--base <base>]"
+        name=$1; base=""; [ "${2:-}" = --base ] && base=${3:-}
+        cmd_ensure "$name" "$base" ;;
+    attach)
+        [ $# -ge 3 ] || err "usage: attach <object> <netkit|veth|uplink> <dev> [--base <base>]"
+        base=""; [ "${4:-}" = --base ] && base=${5:-}
+        cmd_attach "$1" "$2" "$3" "$base" ;;
+    detach)
+        [ $# -ge 2 ] || err "usage: detach <object> <dev> [--no-wait]"
+        cmd_detach "$1" "$2" "${3:-}" ;;
+    setup)
+        [ $# -eq 2 ] || err "usage: setup <object> <ADD|DEL|CHECK>"
+        cmd_setup "$1" "$2" ;;
+    unload-all) cmd_unload_all ;;
+    *) err "usage: ensure | attach | detach | setup | unload-all (see the header of this script)" ;;
+esac

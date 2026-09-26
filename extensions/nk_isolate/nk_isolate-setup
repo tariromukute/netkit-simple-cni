@@ -1,0 +1,42 @@
+#!/bin/bash
+# Setup hook for nk_isolate, run by nk-load on ADD/DEL/CHECK of each container.
+#
+# The group comes from, in order: NK_ISOLATE_GROUP=<n> in CNI_ARGS (per
+# container), then "isolate": {"group": <n>} in the plugin config (per
+# network). No group means the port is unrestricted.
+#
+# Environment (from netkit-ext / nk-load): NK_COMMAND, NK_PIN (this object's
+# pin dir), NK_PORT_ID, CNI_ARGS. The plugin config arrives on stdin.
+set -eo pipefail
+
+le32_hex() {
+    printf '%02x %02x %02x %02x' $(($1 & 255)) $((($1 >> 8) & 255)) $((($1 >> 16) & 255)) $((($1 >> 24) & 255))
+}
+
+config=$(cat)
+map="$NK_PIN/maps/nk_iso_groups"
+key=$(le32_hex "$NK_PORT_ID")
+
+group=""
+IFS=';' read -r -a args <<<"${CNI_ARGS:-}"
+for kv in "${args[@]}"; do
+    [[ "$kv" == NK_ISOLATE_GROUP=* ]] && group=${kv#NK_ISOLATE_GROUP=}
+done
+[ -n "$group" ] || group=$(jq -r '.isolate.group // empty' <<<"$config")
+if [ -n "$group" ] && ! [[ "$group" =~ ^[0-9]+$ ]]; then
+    echo "nk_isolate: group must be a non-negative integer, got '$group'" >&2; exit 1
+fi
+
+case "$NK_COMMAND" in
+    ADD)
+        if [ -n "$group" ]; then
+            bpftool map update pinned "$map" key hex $key value hex $(le32_hex "$group")
+        fi ;;
+    DEL)
+        bpftool map delete pinned "$map" key hex $key 2>/dev/null || true ;;
+    CHECK)
+        if [ -n "$group" ]; then
+            bpftool map lookup pinned "$map" key hex $key >/dev/null 2>&1 ||
+                { echo "nk_isolate: no group recorded for port $NK_PORT_ID" >&2; exit 1; }
+        fi ;;
+esac

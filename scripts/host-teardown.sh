@@ -4,10 +4,12 @@
 #   host-teardown.sh <network-name>...   tear down the named networks
 #   host-teardown.sh --all               tear down every network it knows about
 #
-# Per network: every recorded port's link (which takes its /32 route with it),
-# the port registry, the host-local leases, the iptables rules tagged with the
-# network name, and the gateway address. The shared NKCNI-* chains and the
-# gateway dummy go only when nothing uses them any more.
+# Per network: every recorded port's bpf endpoint/port entries, its links
+# (base and extensions), and its device (which takes its /32 route with it);
+# the port registry and extension records, the host-local leases, the
+# iptables rules tagged with the network name, and the gateway address. The
+# shared NKCNI-* chains, the gateway dummy and the pinned BPF objects (base and
+# extensions) go only when nothing uses them any more.
 #
 # Containers still attached lose connectivity. Stop them first.
 
@@ -16,11 +18,22 @@ set -uo pipefail
 STATE_ROOT=${NETKIT_CNI_STATE_ROOT:-/var/lib/cni/netkit-simple-cni}
 IPAM_ROOT=${NETKIT_CNI_IPAM_ROOT:-/var/lib/cni/networks}
 IPT="iptables -w 10"
+BPF_PIN=${NETKIT_CNI_BPF_PIN:-/sys/fs/bpf/netkit-simple-cni}
+
+le32_hex() {
+    printf '%02x %02x %02x %02x' $(($1 & 255)) $((($1 >> 8) & 255)) $((($1 >> 16) & 255)) $((($1 >> 24) & 255))
+}
+
+ip_hex() {
+    local IFS=. a b c d
+    read -r a b c d <<<"$1"
+    printf '%02x %02x %02x %02x' "$a" "$b" "$c" "$d"
+}
 
 [ $# -ge 1 ] || { echo "usage: $0 <network>... | --all" >&2; exit 2; }
 
 if [ "$1" = "--all" ]; then
-    mapfile -t NETWORKS < <(ls "$STATE_ROOT" 2>/dev/null)
+    mapfile -t NETWORKS < <(ls "$STATE_ROOT" 2>/dev/null | grep -vx bpf)
 else
     NETWORKS=("$@")
 fi
@@ -34,15 +47,32 @@ delete_tagged_rules() {
     done
 }
 
+uplinks=()   # "object device bpf_dir" of torn-down networks with an uplink
+bpf_dir_seen=""
 for net in "${NETWORKS[@]}"; do
     [ -n "$net" ] || continue
     echo "tearing down network '$net'"
     for rec in "$STATE_ROOT/$net"/ports/*.json; do
         [ -f "$rec" ] || continue
         ifname=$(jq -r .host_ifname "$rec")
+        if [ "$(jq -r '.datapath // "host"' "$rec")" = bpf ]; then
+            obj=$(jq -r '.bpf_object // "nk_fwd"' "$rec"); maps="$BPF_PIN/$obj/maps"
+            if [ -d "$maps" ]; then
+                addr=$(jq -r .ip "$rec" | cut -d/ -f1)
+                bpftool map delete pinned "$maps/nk_endpoints" key hex $(ip_hex "$addr") 2>/dev/null &&
+                    echo "  removed bpf endpoint $addr"
+                bpftool map delete pinned "$maps/nk_ports" key hex $(le32_hex "$(jq -r .port_id "$rec")") 2>/dev/null
+                bpftool map delete pinned "$maps/nk_ifindex" key hex $(le32_hex "$(jq -r .host_ifindex "$rec")") 2>/dev/null
+            fi
+            rm -f "$BPF_PIN"/*/links/"$ifname"@*      # base and extension links
+        fi
         ip link del "$ifname" 2>/dev/null && echo "  removed link $ifname"
     done
     meta="$STATE_ROOT/$net/network.json"
+    if [ -f "$meta" ] && [ -n "$(jq -r '.uplink // empty' "$meta")" ]; then
+        uplinks+=("$(jq -r '.bpf_object // "nk_fwd"' "$meta") $(jq -r '.uplink' "$meta") $(jq -r '.bpf_dir // "/usr/local/lib/netkit-simple-cni"' "$meta")")
+    fi
+    [ -f "$meta" ] && bpf_dir_seen=$(jq -r '.bpf_dir // empty' "$meta")
     if [ -f "$meta" ]; then
         gw=$(jq -r .gateway "$meta"); gw_dev=$(jq -r .gateway_device "$meta")
         ip addr del "$gw/32" dev "$gw_dev" 2>/dev/null && echo "  removed $gw from $gw_dev"
@@ -66,3 +96,27 @@ for spec in "filter FORWARD NKCNI-FORWARD" "nat POSTROUTING NKCNI-POSTROUTING"; 
         $IPT -t "$table" -X "$chain" 2>/dev/null && echo "  removed empty chain $table/$chain"
     fi
 done
+
+# Pinned BPF programs and maps go when no bpf-datapath network is left.
+if [ -d "$BPF_PIN" ]; then
+    still_bpf=0
+    for meta in "$STATE_ROOT"/*/network.json; do
+        [ -f "$meta" ] && [ "$(jq -r '.datapath // "host"' "$meta")" = bpf ] && still_bpf=1
+    done
+    if [ "$still_bpf" = 0 ]; then
+        # An uplink's links: unpin and wait for the NIC's hooks to clear
+        # (nk-load detach waits), so nothing is left on a device that stays.
+        for entry in "${uplinks[@]}"; do
+            read -r obj dev bpf_dir <<<"$entry"
+            NK_BPF_DIR="$bpf_dir" NK_BPF_PIN="$BPF_PIN" NK_STATE="$STATE_ROOT" \
+                "$bpf_dir/nk-load" detach "$obj" "$dev" && echo "  detached $obj from uplink $dev"
+        done
+        loader_dir=${bpf_dir_seen:-/usr/local/lib/netkit-simple-cni}
+        if [ -x "$loader_dir/nk-load" ]; then
+            NK_BPF_PIN="$BPF_PIN" NK_STATE="$STATE_ROOT" "$loader_dir/nk-load" unload-all
+        else
+            rm -rf "$BPF_PIN"; rm -f "$STATE_ROOT/bpf/$(basename "$BPF_PIN")"-*.sha256
+        fi
+        echo "  removed pinned BPF objects ($BPF_PIN)"
+    fi
+fi
