@@ -40,7 +40,8 @@ of it per network, through a documented ABI and a second CNI plugin,
 - the standard CNI plugins (for `host-local` IPAM)
 - for `"datapath": "bpf"`: `bpftool` at run time, and `clang` plus a C compiler
   to build (`make install` does it). No libbpf-dev needed.
-- a CNI runtime: containerd + nerdctl, CRI-O, … (plain Docker does not use CNI)
+- a CNI runtime: containerd + nerdctl, CRI-O, Kubernetes (tested with k3s), …
+  (plain Docker does not use CNI)
 
 Check the kernel: `grep CONFIG_NETKIT /boot/config-$(uname -r)`.
 
@@ -262,6 +263,16 @@ Two ship here, under `extensions/`:
 
 [docs/extensions.md](docs/extensions.md) is the reference for writing one.
 
+## Kubernetes
+
+The plugin works as a Kubernetes pod network with `"datapath": "bpf"`. On a
+single-node k3s cluster it passes the upstream sig-network conformance tests
+(47/47, v1.36.4). Services stay with kube-proxy. For bpf networks the plugin
+adds one NAT rule so that the fast path doesn't carry replies that conntrack
+must un-NAT (a Service whose backend is on the same node). Setup files are in
+[`k8s/`](k8s/); [docs/kubernetes.md](docs/kubernetes.md) covers setup, the
+service interaction and k3s specifics.
+
 ## The port registry
 
 Every attachment gets a stable logical port id, written to
@@ -327,6 +338,9 @@ object. Stop the containers first.
 - With `datapath: host`, `FORWARD` accepts everything from the subnet; there is
   no isolation between networks or policy toward the host.
 - Extensions attach to container pairs only, not to the uplink.
+- Kubernetes: single node only (no per-node pod CIDRs or inter-node routes
+  yet). Same-node Service traffic is SNATed to the gateway and takes the host
+  stack; network policy needs an extension.
 - Host state (dummy, chains) is never removed by DEL, only by
   `scripts/host-teardown.sh`: the same model as the standard `bridge` plugin.
 

@@ -30,6 +30,10 @@
 
 set -Eeo pipefail
 
+# System tools first: runtimes may put their own (e.g. k3s's BusyBox) ahead of
+# them in PATH, and this script relies on GNU/iproute2 behaviour.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
+
 NK_ABI=1
 NK_BPF_DIR=${NK_BPF_DIR:-/usr/local/lib/netkit-simple-cni}
 NK_BPF_PIN=${NK_BPF_PIN:-/sys/fs/bpf/netkit-simple-cni}

@@ -1,0 +1,6 @@
+# /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/10-netkit-cni.toml
+# Gives k3s's containerd its own CNI config directory, so it doesn't pick up
+# whatever else is in /etc/cni/net.d, and the standard plugin directory.
+[plugins.'io.containerd.cri.v1.runtime'.cni]
+  conf_dir = "/etc/cni/k3s.d"
+  bin_dirs = ["/opt/cni/bin"]

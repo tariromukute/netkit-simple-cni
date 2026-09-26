@@ -1,0 +1,6 @@
+# /etc/rancher/k3s/config.yaml for a k3s node networked by netkit-simple-cni.
+flannel-backend: none                 # netkit-simple-cni is the pod network
+disable-network-policy: true          # kube-router's policy lives in FORWARD, which the bpf path bypasses
+disable: [traefik, servicelb, metrics-server]
+cluster-cidr: 10.42.0.0/16            # must match the conflist's ipam subnet
+write-kubeconfig-mode: "0644"

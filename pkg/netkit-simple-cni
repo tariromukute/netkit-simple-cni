@@ -54,6 +54,10 @@
 
 set -Eeo pipefail
 
+# System tools first: runtimes may put their own (e.g. k3s's BusyBox) ahead of
+# them in PATH, and this script relies on GNU/iproute2 behaviour.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
+
 STATE_ROOT=${NETKIT_CNI_STATE_ROOT:-/var/lib/cni/netkit-simple-cni}
 LOCK_FILE=${NETKIT_CNI_LOCK_FILE:-/run/netkit-simple-cni.lock}
 IPT="iptables -w 10"
@@ -308,6 +312,16 @@ ensure_host_network() {
         ipt_ensure_jump nat POSTROUTING "$NAT_CHAIN"
         ipt_ensure_rule nat "$NAT_CHAIN" -s "$subnet" ! -d "$subnet" \
             -m comment --comment "$tag" -j MASQUERADE
+    fi
+    # bpf only: the reply to a connection the host DNATed toward one of our
+    # containers (a Kubernetes Service whose backend is on this node, a
+    # hostPort) would take the fast path straight back to the client and skip
+    # conntrack's reverse NAT. SNAT such connections to the gateway, so the
+    # reply is addressed to the host and returns through it.
+    if [ "$DATAPATH" = bpf ]; then
+        ipt_ensure_jump nat POSTROUTING "$NAT_CHAIN"
+        ipt_ensure_rule nat "$NAT_CHAIN" -s "$subnet" -m conntrack --ctstate DNAT \
+            -m comment --comment "$tag" -j SNAT --to-source "$gateway"
     fi
 
     # What was built for the network as a whole, so scripts/host-teardown.sh
