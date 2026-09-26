@@ -214,3 +214,18 @@ sudo make test-extensions   # nk_null on three configs, plus the nk_isolate suit
 
 `nk_null` measures what the extension point costs; see experiment 05 in
 `netkit-datapath-publication` for the numbers.
+
+## Cost, and how to keep it down
+
+Each attached program costs about 80–90 cycles per packet (≈ 20 ns; +1.9 %
+of a 64 B container-to-container packet on the test machine), independent of
+what it does. The profile behind that number shows why. bpf_mprog calls every
+program on a hook through the same indirect call site, and each added program
+adds one indirect call per packet that the CPU mispredicts. So:
+
+- Put related functions in **one program** (BPF-to-BPF calls are direct)
+  rather than attaching several.
+- If you dispatch with tail calls, use **constant indices**: the x86 JIT turns
+  those into direct jumps. Variable indices stay indirect.
+- Keep chains of extensions short. On bulk TCP the cost is paid per GSO
+  segment and mostly disappears; at small packets it doesn't.

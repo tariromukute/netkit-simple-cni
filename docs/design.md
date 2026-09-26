@@ -232,6 +232,8 @@ Extension state lives in the extension's own maps, filled by its setup hook.
 
 ### Cost
 
-An extension adds one program run per packet on its hook. `nk_null`, an
-extension that only returns `NEXT`, measures that cost (experiment 05 in the
-companion repository).
+An extension adds one program run per packet on its hook: about 80–90 cycles
+for an empty one (`nk_null`, experiment 05 in the companion repository).
+Nearly all of it is one mispredicted indirect call per program, because
+bpf_mprog calls every program on a hook from the same call site. That is why
+docs/extensions.md recommends one program per extension.
