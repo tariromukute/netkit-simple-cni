@@ -336,9 +336,20 @@ ensure_host_network() {
           bpf_dir: $bpf_dir}' >"$NET_STATE/network.json"
 }
 
+# Port ids key the host-wide nk_ports map, so they are allocated host-wide
+# (under the lock), not per network: two bpf networks numbering their ports
+# from 1 each overwrote the other's entries. A host whose networks were
+# created before this starts after the highest id any port record holds.
 next_port_id() {
-    local counter="$NET_STATE/next_port_id" id=1
-    [ -f "$counter" ] && id=$(cat "$counter")
+    local counter="$STATE_ROOT/next_port_id" id=1 records
+    if [ -f "$counter" ]; then
+        id=$(cat "$counter")
+    else
+        records=("$STATE_ROOT"/*/ports/*.json)
+        if [ -e "${records[0]}" ]; then
+            id=$(( $(jq -s 'map(.port_id // 0) | max // 0' "${records[@]}") + 1 ))
+        fi
+    fi
     echo $(( id + 1 )) >"$counter"
     echo "$id"
 }

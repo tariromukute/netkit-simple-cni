@@ -210,6 +210,24 @@ if [ "$DATAPATH" = bpf ]; then
         check "extension $e runs before the base program ($order)" \
             bash -c "[[ ' $order' == *' $ext_id '*'$base_id '* ]]"
     done
+    # A second bpf network shares the host's maps: its ports must not reuse
+    # this network's port ids (nk_ports is keyed by port id alone).
+    NET2="$NET-second"
+    CONF2=$(jq -c --arg n "$NET2" --arg s "10.198.$OCT.0/24" --arg g "10.198.$OCT.1" \
+        '.name = $n | .ipam.subnet = $s | .ipam.gateway = $g' <<<"$CONF")
+    ip netns add nsc-e
+    if cni_run ADD "$PLUGIN" nsc-e test-9 "" "$CONF2" >/dev/null; then
+        ids=$(jq -s -c 'map(.port_id)' "$STATE_ROOT/$NET/ports/"*.json)
+        id2=$(jq .port_id "$STATE_ROOT/$NET2/ports/test-9-eth0.json")
+        check "a second network's port id ($id2) is not one of $NET's ($ids)" \
+            bash -c "jq -e --argjson x $id2 'index(\$x) == null' <<<'$ids'"
+        check "nk_ports holds both networks' ports" test "$(map_len nk_ports)" -eq 5
+    else
+        fail "ADD on a second bpf network"
+    fi
+    cni_run DEL "$PLUGIN" nsc-e test-9 "" "$CONF2" >/dev/null 2>&1
+    ip netns del nsc-e
+    "$REPO/scripts/host-teardown.sh" "$NET2" >/dev/null 2>&1
 fi
 
 echo "-- connectivity"

@@ -275,7 +275,8 @@ service interaction and k3s specifics.
 
 ## The port registry
 
-Every attachment gets a stable logical port id, written to
+Every attachment gets a stable logical port id, unique on the host (the bpf
+maps are shared by every network, so ids are allocated host-wide), written to
 `/var/lib/cni/netkit-simple-cni/<network>/ports/<container-id>-<ifname>.json`:
 
 ```json
