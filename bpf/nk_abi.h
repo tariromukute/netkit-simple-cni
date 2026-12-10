@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
 /* netkit-simple-cni extension ABI, version NK_ABI_VERSION.
  *
  * What the CNI promises BPF programs that run alongside its datapath: the

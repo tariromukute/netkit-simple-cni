@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /* nk-attach: attach, detach and inspect BPF programs on netkit and tcx hooks.
  *
  *   nk-attach link   PINNED_PROG DEV TYPE LINK_PIN [--first | --last | --before PROG_ID]

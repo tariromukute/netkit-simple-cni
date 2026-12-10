@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /* netkit-simple-cni base BPF datapath: forward between local containers, and
  * between containers and an uplink NIC, without the host IP stack.
  *

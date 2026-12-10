@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Acceptance suite for netkit-simple-cni, driven through plain network
 # namespaces so no container runtime is involved: addressing, static IPs,
 # connectivity, CHECK, DEL, leak-free ADD/DEL cycles for every config, and for

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Acceptance test for the example extension nk_isolate, chained after
 # netkit-simple-cni through netkit-ext -- the conflist a runtime would run:
 #

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
 /* Minimal BPF program support for netkit-simple-cni.
  *
  * Just the handful of helpers and macros nk_fwd.bpf.c uses, so the program

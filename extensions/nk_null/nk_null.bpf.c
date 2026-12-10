@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /* nk_null: an extension that does nothing.
  *
  * Every packet is handed on to the next program (NETKIT_NEXT / TCX_NEXT), so

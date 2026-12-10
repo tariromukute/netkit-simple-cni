@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/10-netkit-cni.toml
 # Gives k3s's containerd its own CNI config directory, so it doesn't pick up
 # whatever else is in /etc/cni/net.d, and the standard plugin directory.

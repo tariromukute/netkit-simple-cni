@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Remove the host state netkit-simple-cni creates.
 #
 #   host-teardown.sh <network-name>...   tear down the named networks

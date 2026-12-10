@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /* nk_isolate: group-based isolation between containers.
  *
  * Every port may carry a group (nk_iso_groups: port id -> group, written by
