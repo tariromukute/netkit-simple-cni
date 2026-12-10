@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use netkit-simple-cni in your research, please cite it as below."
+type: software
+title: "netkit-simple-cni: a minimal, extensible netkit CNI plugin"
+abstract: >-
+  A bridgeless CNI plugin built on Linux netkit devices, with a host-routing
+  datapath, an eBPF datapath that redirects packets between containers and to
+  a NIC, and an extension interface for chaining further BPF programs.
+authors:
+  - family-names: Mukute
+    given-names: Tariro
+    orcid: "https://orcid.org/0000-0003-1785-024X"
+repository-code: "https://github.com/tariromukute/netkit-simple-cni"
+license: GPL-2.0-only
+version: 0.1.0
+keywords:
+  - cni
+  - ebpf
+  - netkit
+  - container networking
+  - kubernetes
+  - linux
