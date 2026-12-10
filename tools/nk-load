@@ -159,6 +159,7 @@ cmd_setup() {
     hook=$(jq -r '.setup // empty' "$m")
     [ -n "$hook" ] || { cat >/dev/null; return 0; }
     [ -x "$NK_BPF_DIR/$hook" ] || err "setup hook '$hook' of '$name' not found or not executable"
+    # shellcheck disable=SC2097,SC2098 # NK_BPF_PIN is passed on unchanged, so both see one value
     NK_COMMAND=$command NK_PIN="$NK_BPF_PIN/$name" NK_BPF_PIN="$NK_BPF_PIN" "$NK_BPF_DIR/$hook"
 }
 

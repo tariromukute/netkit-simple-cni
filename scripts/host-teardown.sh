@@ -34,6 +34,7 @@ ip_hex() {
 [ $# -ge 1 ] || { echo "usage: $0 <network>... | --all" >&2; exit 2; }
 
 if [ "$1" = "--all" ]; then
+    # shellcheck disable=SC2010 # CNI network names contain no whitespace
     mapfile -t NETWORKS < <(ls "$STATE_ROOT" 2>/dev/null | grep -vx bpf)
 else
     NETWORKS=("$@")

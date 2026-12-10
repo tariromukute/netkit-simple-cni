@@ -1,0 +1,3 @@
+# bpftool takes map keys and values as separate hex bytes, so the scripts split
+# $(ip_hex …) and $(le32_hex …) into words on purpose.
+disable=SC2046
