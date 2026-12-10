@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Setup hook for nk_isolate, run by nk-load on ADD/DEL/CHECK of each container.
 #
 # The group comes from, in order: NK_ISOLATE_GROUP=<n> in CNI_ARGS (per

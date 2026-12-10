@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Remove the host state netkit-simple-cni creates.
 #
 #   host-teardown.sh <network-name>...   tear down the named networks
@@ -33,6 +34,7 @@ ip_hex() {
 [ $# -ge 1 ] || { echo "usage: $0 <network>... | --all" >&2; exit 2; }
 
 if [ "$1" = "--all" ]; then
+    # shellcheck disable=SC2010 # CNI network names contain no whitespace
     mapfile -t NETWORKS < <(ls "$STATE_ROOT" 2>/dev/null | grep -vx bpf)
 else
     NETWORKS=("$@")

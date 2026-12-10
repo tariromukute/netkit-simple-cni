@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 .PHONY: build install install-examples uninstall test test-extensions test-nerdctl teardown clean help
 
 CNI_BIN_DIR  := /opt/cni/bin

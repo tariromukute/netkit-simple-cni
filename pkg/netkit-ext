@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # /opt/cni/bin/netkit-ext
 #
 # A chained CNI plugin that attaches BPF extensions to a container attached by

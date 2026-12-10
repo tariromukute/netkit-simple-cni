@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Acceptance suite through a real container runtime (nerdctl/containerd):
 # addressing, DNS, restart, and concurrent ADD/DEL. For a `"datapath": "bpf"`
 # network it also checks that container <-> container traffic bypasses host IP

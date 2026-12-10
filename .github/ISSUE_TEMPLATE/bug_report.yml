@@ -1,0 +1,69 @@
+name: Bug report
+description: Something doesn't work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please check the [known limitations](https://github.com/tariromukute/netkit-simple-cni#known-limitations) and [troubleshooting](https://github.com/tariromukute/netkit-simple-cni/blob/main/docs/operations.md#troubleshooting) first. Security problems go to [SECURITY.md](https://github.com/tariromukute/netkit-simple-cni/blob/main/SECURITY.md), not a public issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest set of commands that shows the problem.
+      render: bash
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime
+      options:
+        - Network namespaces (plugin run by hand)
+        - containerd / nerdctl
+        - Kubernetes (k3s)
+        - Kubernetes (other distribution)
+        - CRI-O
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: datapath
+    attributes:
+      label: Datapath
+      options:
+        - host
+        - bpf
+        - bpf with an uplink
+        - bpf with extensions
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Network configuration
+      description: The conflist of the network involved.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: check-host
+    attributes:
+      label: Output of scripts/check-host.sh
+      description: Kernel, iproute2, tools and the installed version.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Plugin log
+      description: Set `"logFile"` in the plugin config, reproduce the problem, and paste the relevant part.
+      render: text
