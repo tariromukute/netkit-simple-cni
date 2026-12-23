@@ -48,7 +48,9 @@ JSON to fd 3, so no stray tool output can corrupt it.
 - One `flock` serialises each whole command: parallel `compose up` otherwise
   races on the dummy, the chains and port ids.
 - After IPAM succeeds, an `ERR` trap rolls back the link, the port record and
-  the lease before reporting the error.
+  the lease when a command fails unexpectedly. Errors the plugin reports
+  itself (setting up the bpf datapath or the uplink, attaching a program)
+  leave them for the runtime's DEL to remove.
 - `cni_error` never prints from inside `$(…)`; only the parent reports, so the
   runtime never sees two JSON objects.
 

@@ -26,7 +26,7 @@ sudo systemctl start k3s
 |---|---|
 | `k8s/k3s/config.yaml` | k3s without flannel and without its network-policy controller. `cluster-cidr` must match the conflist's subnet. |
 | `k8s/k3s/containerd-cni.toml` | Points k3s's containerd at its own CNI config directory, `/etc/cni/k3s.d`. Without it, k3s uses `/etc/cni/net.d` and picks the lexically first config there, whatever that is. |
-| `k8s/10-netkit-k8s.conflist` | The pod network: netkit L3, `datapath: bpf`, `host-local` IPAM on 10.42.0.0/16, plus `portmap` for `hostPort`. |
+| `k8s/10-netkit-k8s.conflist` | The pod network: netkit L3, `datapath: bpf`, `host-local` IPAM on 10.42.0.0/16, plus `portmap` for `hostPort`. libcni runs `portmap` for every pod, so `/opt/cni/bin/portmap` must exist. |
 
 A multi-node cluster would need a per-node subnet (the node's `podCIDR`)
 and routes between nodes. This plugin doesn't provide either yet.

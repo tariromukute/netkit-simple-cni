@@ -38,7 +38,7 @@ the plugin at `build/`:
 ```bash
 CONF=$(jq -c '.plugins[0] + {cniVersion: .cniVersion, name: .name, bpfDir: "'$PWD'/build"}' examples/netkit-bpf.conflist)
 # ... ADD demo-a and demo-b as above, then:
-nstat -n; ip netns exec demo-a ping -c 100 -i 0.01 "$B" >/dev/null; nstat -az IpForwDatagrams   # stays 0
+nstat -n; ip netns exec demo-a ping -c 100 -i 0.01 "$B" >/dev/null; nstat -z IpForwDatagrams    # stays 0
 bpftool map dump pinned /sys/fs/bpf/netkit-simple-cni/nk_fwd/maps/nk_endpoints
 ```
 
@@ -49,7 +49,8 @@ the programs once no bpf network is left.
 
 A runtime runs the conflist's plugins in order and feeds each the previous
 result. By hand, that is netkit-simple-cni, then `netkit-ext` with its
-output as `prevResult`:
+output as `prevResult`. Run this in place of the bpf section's ADD step, on
+freshly created demo-a and demo-b:
 
 ```bash
 EXT='{"cniVersion":"1.0.0","name":"netkit-bpf-network","type":"netkit-ext","bpfDir":"'$PWD'/build","extensions":["nk_isolate"]}'

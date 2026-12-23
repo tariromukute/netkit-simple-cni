@@ -7,7 +7,7 @@ either decides its fate or hands it on. Examples ship in `extensions/`:
 | Extension | What it does |
 |---|---|
 | `nk_null` | Nothing: every program returns `NEXT`. Measures the cost of the extension point and is the conformance test's extension. |
-| `nk_isolate` | Group-based isolation: container-to-container traffic between ports in different groups is dropped. Reads the base maps, owns one map of its own, and has a setup hook. The template for a real extension. |
+| `nk_isolate` | Group-based isolation: container-to-container traffic between ports in different groups is dropped. Reads the base maps, owns two maps of its own (groups and counters), and has a setup hook. The template for a real extension. |
 
 Extensions are attached by a second, chained CNI plugin, `netkit-ext`, so a
 network opts in from its conflist and the base plugin never changes:
@@ -31,7 +31,9 @@ hook, and how the two plugins find each other. ABI version **1**, IPv4 only.
 
 `bpf/nk_abi.h` is the whole promise. Include it (and `bpf/nk_bpf.h`, the
 minimal helper header, or libbpf's if you have it) and build with
-`clang -O2 -target bpf -Ibpf`.
+`clang -O2 -g -target bpf -Ibpf -I/usr/include/$(uname -m)-linux-gnu`, as the
+Makefile does. `-g` matters: without BTF, an object with maps of its own won't
+load.
 
 ### Maps it can read
 
@@ -95,7 +97,8 @@ sender's transmit completed and is silent. Count drops accordingly.
 
 - The map layouts, names and pin paths of ABI 1 do not change. New fields or
   maps mean ABI 2.
-- `nk_stats` indices only grow; existing ones never move.
+- `nk_stats` has a fixed set of counters in ABI 1 (indices 0–11). Their number
+  is the map's `max_entries`, so a new counter changes the map and means ABI 2.
 - The loader refuses a manifest whose `abi` differs from the CNI's.
 
 ## The manifest
@@ -122,7 +125,7 @@ entirely by it; object and program names carry no meaning.
 
 | Key | Meaning |
 |---|---|
-| `name` | Manifest name, used in `extensions` lists and as the pin directory. Must match the file name. |
+| `name` | Manifest name. The loader finds a manifest, and names its pin directory, by the file name (`<name>.json`), so keep the two equal. |
 | `abi` | ABI version the object was written against. Must be `1`. |
 | `role` | `extension`, or `base` for a datapath that replaces `nk_fwd` (see below). |
 | `object` | The compiled object, relative to the BPF directory. |
@@ -173,8 +176,9 @@ extension can take network-wide settings from its own config key (`nk_isolate`
 reads `isolate.group`) and per-container ones from `CNI_ARGS`
 (`NK_ISOLATE_GROUP=2`).
 
-A non-zero exit fails the command with the hook's stderr in the CNI error.
-DEL must succeed when the state is already gone. Write map values as raw
+On ADD and CHECK, a non-zero exit fails the command with the hook's stderr in
+the CNI error. On DEL the exit status is ignored, so DEL must clean up on its
+own, also when the state is already gone. Write map values as raw
 bytes with `bpftool map update pinned … key hex … value hex …`; integers are
 little-endian (see `nk_isolate-setup`).
 
@@ -195,8 +199,9 @@ in reverse order, removes the extensions before the pair goes.
 base object, with `role: base` in its manifest. It must provide the five ABI
 maps under their names (the CNI writes them) and a program for every device
 kind the network uses (`netkit` or `veth`, plus `uplink` with an `uplink`).
-Networks on one host share one base object at a time; switching needs a
-teardown.
+Use one base object per host at a time, and tear down before switching. The
+loader doesn't enforce it: a network with a different `bpfObject` loads beside
+the first, and both could attach to the same uplink.
 
 ## Building and testing
 
