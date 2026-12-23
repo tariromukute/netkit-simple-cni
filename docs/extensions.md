@@ -212,8 +212,8 @@ sudo EXTENSIONS=my_ext tests/netns-acceptance.sh examples/netkit-bpf.conflist
 sudo make test-extensions   # nk_null on three configs, plus the nk_isolate suite
 ```
 
-`nk_null` measures what the extension point costs; see experiment 05 in
-`netkit-datapath-publication` for the numbers.
+`nk_null` also measures what the extension point costs; the numbers are in
+[performance.md](performance.md#extension-cost).
 
 ## Cost, and how to keep it down
 

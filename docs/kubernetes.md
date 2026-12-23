@@ -58,9 +58,9 @@ isn't DNATed, so it keeps the fast path. The rule also covers `hostPort`
 The cost:
 
 - **Service traffic takes the host stack in both directions**, with iptables
-  and conntrack. Experiment 06 in the companion repository measures it against
-  Cilium, which translates at `connect()` and keeps service traffic on its
-  fast path.
+  and conntrack. [performance.md](performance.md#kubernetes-against-cilium)
+  measures it against Cilium, which translates at `connect()` and keeps
+  service traffic on its fast path.
 - **Backends see the gateway as the client** for same-node service traffic.
   kube-proxy's default (`externalTrafficPolicy: Cluster`) already does this
   for NodePort traffic.

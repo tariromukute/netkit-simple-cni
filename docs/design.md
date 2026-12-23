@@ -80,8 +80,9 @@ Since 6.11, `netkit_xmit()` classifies received frames with
 end (learned by proxy ARP), so the receiver would see `PACKET_OTHERHOST` and IP
 would drop it. The program writes the destination container's MAC and the
 destination host end's MAC in one 12-byte store. In L3 mode every address is
-zero and nothing needs rewriting — the one concrete L2/L3 difference, and one of
-the things experiment 02 measures.
+zero and nothing needs rewriting — the one concrete L2/L3 difference. It costs
+under 1 % of the 64 B packet rate
+([performance](performance.md#container-to-container-with-the-bpf-datapath)).
 
 ### Same IP semantics as the host datapath
 
@@ -233,7 +234,8 @@ Extension state lives in the extension's own maps, filled by its setup hook.
 ### Cost
 
 An extension adds one program run per packet on its hook: about 80–90 cycles
-for an empty one (`nk_null`, experiment 05 in the companion repository).
+for an empty one (`nk_null`; see [performance](performance.md#extension-cost)).
 Nearly all of it is one mispredicted indirect call per program, because
 bpf_mprog calls every program on a hook from the same call site. That is why
-docs/extensions.md recommends one program per extension.
+[extensions.md](extensions.md#cost-and-how-to-keep-it-down) recommends one
+program per extension.
