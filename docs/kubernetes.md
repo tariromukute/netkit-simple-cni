@@ -26,7 +26,7 @@ sudo systemctl start k3s
 |---|---|
 | `k8s/k3s/config.yaml` | k3s without flannel and without its network-policy controller. `cluster-cidr` must match the conflist's subnet. |
 | `k8s/k3s/containerd-cni.toml` | Points k3s's containerd at its own CNI config directory, `/etc/cni/k3s.d`. Without it, k3s uses `/etc/cni/net.d` and picks the lexically first config there, whatever that is. |
-| `k8s/10-netkit-k8s.conflist` | The pod network: netkit L3, `datapath: bpf`, `host-local` IPAM on 10.42.0.0/16, plus `portmap` for `hostPort`. |
+| `k8s/10-netkit-k8s.conflist` | The pod network: netkit L3, `datapath: bpf`, `host-local` IPAM on 10.42.0.0/16, plus `portmap` for `hostPort`. libcni runs `portmap` for every pod, so `/opt/cni/bin/portmap` must exist. |
 
 A multi-node cluster would need a per-node subnet (the node's `podCIDR`)
 and routes between nodes. This plugin doesn't provide either yet.
@@ -58,9 +58,9 @@ isn't DNATed, so it keeps the fast path. The rule also covers `hostPort`
 The cost:
 
 - **Service traffic takes the host stack in both directions**, with iptables
-  and conntrack. Experiment 06 in the companion repository measures it against
-  Cilium, which translates at `connect()` and keeps service traffic on its
-  fast path.
+  and conntrack. [performance.md](performance.md#kubernetes-against-cilium)
+  measures it against Cilium, which translates at `connect()` and keeps
+  service traffic on its fast path.
 - **Backends see the gateway as the client** for same-node service traffic.
   kube-proxy's default (`externalTrafficPolicy: Cluster`) already does this
   for NodePort traffic.

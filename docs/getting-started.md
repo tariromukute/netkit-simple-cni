@@ -38,7 +38,7 @@ the plugin at `build/`:
 ```bash
 CONF=$(jq -c '.plugins[0] + {cniVersion: .cniVersion, name: .name, bpfDir: "'$PWD'/build"}' examples/netkit-bpf.conflist)
 # ... ADD demo-a and demo-b as above, then:
-nstat -n; ip netns exec demo-a ping -c 100 -i 0.01 "$B" >/dev/null; nstat -az IpForwDatagrams   # stays 0
+nstat -n; ip netns exec demo-a ping -c 100 -i 0.01 "$B" >/dev/null; nstat -z IpForwDatagrams    # stays 0
 bpftool map dump pinned /sys/fs/bpf/netkit-simple-cni/nk_fwd/maps/nk_endpoints
 ```
 
@@ -49,7 +49,8 @@ the programs once no bpf network is left.
 
 A runtime runs the conflist's plugins in order and feeds each the previous
 result. By hand, that is netkit-simple-cni, then `netkit-ext` with its
-output as `prevResult`:
+output as `prevResult`. Run this in place of the bpf section's ADD step, on
+freshly created demo-a and demo-b:
 
 ```bash
 EXT='{"cniVersion":"1.0.0","name":"netkit-bpf-network","type":"netkit-ext","bpfDir":"'$PWD'/build","extensions":["nk_isolate"]}'
@@ -71,12 +72,4 @@ DNS inside a bare netns uses the host's `/etc/resolv.conf`; if that points at
 `127.0.0.53` (systemd-resolved), create `/etc/netns/<name>/resolv.conf` with a
 reachable resolver. Containers started by nerdctl are not affected.
 
-## Troubleshooting
-
-- `Error: Unknown device type.` — iproute2 < 6.8. Check `ip -V`.
-- `RTNETLINK answers: Operation not supported` on `type netkit` — kernel
-  without `CONFIG_NETKIT`.
-- Set `"logFile"` in the config and read it; every command logs its inputs.
-- Containers reach each other but not the internet: check `iptables -S FORWARD`
-  shows the `NKCNI-FORWARD` jump *before* Docker's chains, and
-  `iptables -t nat -S NKCNI-POSTROUTING`.
+If a step fails, see [Troubleshooting](operations.md#troubleshooting).
