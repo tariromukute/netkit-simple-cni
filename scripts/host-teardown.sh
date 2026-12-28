@@ -34,8 +34,13 @@ ip_hex() {
 [ $# -ge 1 ] || { echo "usage: $0 <network>... | --all" >&2; exit 2; }
 
 if [ "$1" = "--all" ]; then
-    # shellcheck disable=SC2010 # CNI network names contain no whitespace
-    mapfile -t NETWORKS < <(ls "$STATE_ROOT" 2>/dev/null | grep -vx bpf)
+    # Networks only: the port-id counter, the BPF object hashes and extension
+    # state live in the same directory.
+    NETWORKS=()
+    for dir in "$STATE_ROOT"/*/; do
+        [ -f "$dir/network.json" ] || [ -d "$dir/ports" ] || continue
+        dir=${dir%/}; NETWORKS+=("${dir##*/}")
+    done
 else
     NETWORKS=("$@")
 fi

@@ -3,7 +3,7 @@
 # Acceptance suite for netkit-simple-cni, driven through plain network
 # namespaces so no container runtime is involved: addressing, static IPs,
 # connectivity, CHECK, DEL, the rollback of a failed ADD (bpf configs), leak-free
-# ADD/DEL cycles for every config, and for
+# ADD/DEL cycles for every config, host-teardown.sh --all, and for
 # `"datapath": "bpf"` configs the map entries, links and the fast-path proof:
 # container <-> container traffic must bypass the host's IP forwarding. Running
 # under a real runtime is covered by nerdctl-acceptance.sh.
@@ -357,6 +357,19 @@ check "no leaks after $CYCLES cycles" test "$(leak_report)" = "0 0 0"
 printf "     %.1f ms per ADD+DEL\n" "$(echo "$elapsed * 1000 / $CYCLES" | bc -l)"
 
 "$REPO/scripts/host-teardown.sh" "$NET" >/dev/null
+
+echo "-- host-teardown.sh --all"
+# A scratch state root: one network, plus the files that sit beside networks.
+TD=$(mktemp -d)
+mkdir -p "$TD/state/net-x/ports" "$TD/state/ext-x" "$TD/state/bpf" "$TD/ipam/net-x"
+echo 7 >"$TD/state/next_port_id"
+NETKIT_CNI_STATE_ROOT="$TD/state" NETKIT_CNI_IPAM_ROOT="$TD/ipam" NETKIT_CNI_BPF_PIN="$TD/pin" \
+    "$REPO/scripts/host-teardown.sh" --all >/dev/null 2>&1
+check "--all removes the network's state and leases" \
+    bash -c "[ ! -e '$TD/state/net-x' ] && [ ! -e '$TD/ipam/net-x' ]"
+check "--all keeps the port-id counter, BPF hashes and extension state" \
+    bash -c "[ -f '$TD/state/next_port_id' ] && [ -d '$TD/state/bpf' ] && [ -d '$TD/state/ext-x' ]"
+rm -rf "$TD"
 
 echo "== $NET: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
