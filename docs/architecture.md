@@ -5,13 +5,26 @@ works this way is in [design.md](design.md); how to inspect a running host is
 in [operations.md](operations.md).
 
 ```
-  container netns                  host
-  ┌──────────────┐                 ┌──────────────────────────────────────┐
-  │ eth0 (peer)  │═══ netkit ═════ │ nkXXXXXXXX (primary)                 │
-  │ 10.60.0.5/16 │                 │   route 10.60.0.5/32 dev nkXXXXXXXX  │
-  │ default via  │                 │ nkgw0 (dummy)  10.60.0.1/32          │
-  │   10.60.0.1  │                 │ FORWARD accept + MASQUERADE          │
-  └──────────────┘                 └──────────────────────────────────────┘
+     Container A                           Container B
+   ┌────────────────┐                    ┌────────────────┐
+   │ eth0 10.60.0.2 │                    │ eth0 10.60.0.3 │
+   │  netkit peer   │                    │  netkit peer   │
+   └───────╥────────┘                    └───────╥────────┘
+           ║                                     ║
+ ┌─ Host ──╫─────────────────────────────────────╫───────────┐
+ │ ┌───────╨────────┐                    ┌───────╨────────┐  │
+ │ │   nk1a2b3c4d   ├┄┄ bpf datapath ┄┄┄▶│   nk5e6f7a8b   │  │
+ │ │ netkit primary │                    │ netkit primary │  │
+ │ └───────┬────────┘                    └───────▲────────┘  │
+ │         └──────────▶ host routing ────────────┘           │
+ │                    /32 per container                      │
+ │                            │ masquerade                   │
+ │                            ▼                              │
+ │                       uplink NIC                          │
+ │                            │                              │
+ └────────────────────────────┼──────────────────────────────┘
+                              ▼
+                           network
 ```
 
 ## What ADD builds
@@ -42,10 +55,22 @@ the map entries and the link) with `prevResult`.
 ## The bpf datapath
 
 ```
-  client container                           server container
-  eth0 (netkit peer) ── nk_peer ──bpf_redirect──▶ primary ──▶ eth0
-                        lookup dst in nk_endpoints; TTL-1; in L2, rewrite MACs
-                        miss (gateway, host, internet): NEXT → host stack
+     Container A                           Container B
+   ┌────────────────┐                    ┌────────────────┐
+   │ eth0 10.60.0.2 │                    │ eth0 10.60.0.3 │
+   │  netkit peer   │                    │  netkit peer   │
+   └───────╥────────┘                    └───────╥────────┘
+           ║ nk_peer: dst in nk_endpoints?       ▲
+           ╟┄┄┄┄┄┄┄ hit: bpf_redirect ┄┄┄┄┄┐     ║
+ ┌─ Host ──╫───────────────────────────────┊─────╫───────────┐
+ │ ┌───────╨────────┐                    ┌─▼─────╨────────┐  │
+ │ │   nk1a2b3c4d   │                    │   nk5e6f7a8b   │  │
+ │ │ netkit primary │                    │ netkit primary │  │
+ │ └───────┬────────┘                    └────────────────┘  │
+ │         │ miss: NEXT                                      │
+ │         ▼                                                 │
+ │    host stack (gateway, host, internet)                   │
+ └───────────────────────────────────────────────────────────┘
 ```
 
 One object, [`bpf/nk_fwd.bpf.c`](../bpf/nk_fwd.bpf.c) (manifest

@@ -8,13 +8,26 @@ with [netkit](https://lwn.net/Articles/949960/) devices instead of a bridge,
 with an optional, extensible eBPF datapath.
 
 ```
-  container netns                  host
-  ┌──────────────┐                 ┌──────────────────────────────────────┐
-  │ eth0 (peer)  │═══ netkit ═════ │ nkXXXXXXXX (primary)                 │
-  │ 10.60.0.5/16 │                 │   route 10.60.0.5/32 dev nkXXXXXXXX  │
-  │ default via  │                 │ nkgw0 (dummy)  10.60.0.1/32          │
-  │   10.60.0.1  │                 │ FORWARD accept + MASQUERADE          │
-  └──────────────┘                 └──────────────────────────────────────┘
+     Container A                           Container B
+   ┌────────────────┐                    ┌────────────────┐
+   │ eth0 10.60.0.2 │                    │ eth0 10.60.0.3 │
+   │  netkit peer   │                    │  netkit peer   │
+   └───────╥────────┘                    └───────╥────────┘
+           ║                                     ║
+ ┌─ Host ──╫─────────────────────────────────────╫───────────┐
+ │ ┌───────╨────────┐                    ┌───────╨────────┐  │
+ │ │   nk1a2b3c4d   ├┄┄ bpf datapath ┄┄┄▶│   nk5e6f7a8b   │  │
+ │ │ netkit primary │                    │ netkit primary │  │
+ │ └───────┬────────┘                    └───────▲────────┘  │
+ │         └──────────▶ host routing ────────────┘           │
+ │                    /32 per container                      │
+ │                            │ masquerade                   │
+ │                            ▼                              │
+ │                       uplink NIC                          │
+ │                            │                              │
+ └────────────────────────────┼──────────────────────────────┘
+                              ▼
+                           network
 ```
 
 > **Status:** research prototype, maintained on a best-effort basis. IPv4 only,
