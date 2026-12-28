@@ -1,51 +1,56 @@
 # netkit-simple-cni
 
 [![CI](https://github.com/tariromukute/netkit-simple-cni/actions/workflows/ci.yml/badge.svg)](https://github.com/tariromukute/netkit-simple-cni/actions/workflows/ci.yml)
-[![License: GPL-2.0](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
+[![License: GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-blue.svg)](LICENSE)
 
-A small, bridgeless CNI plugin built on [netkit](https://lwn.net/Articles/949960/)
-devices. Each container gets a point-to-point netkit pair, a `/32` host route
-and a default route to a gateway address held on a dummy device. Traffic
-between containers is forwarded by the host routing table or by a small eBPF
-datapath that redirects packets straight from one pair to the other, and
-further BPF programs can be chained in front of that datapath as extensions.
+A small Linux CNI plugin for containerd and Kubernetes that connects containers
+with [netkit](https://lwn.net/Articles/949960/) devices instead of a bridge,
+with an optional, extensible eBPF datapath.
 
 ```
-  container netns                  host
-  ┌──────────────┐                 ┌──────────────────────────────────────┐
-  │ eth0 (peer)  │═══ netkit ═════ │ nkXXXXXXXX (primary)                 │
-  │ 10.60.0.5/16 │                 │   route 10.60.0.5/32 dev nkXXXXXXXX  │
-  │ default via  │                 │ nkgw0 (dummy)  10.60.0.1/32          │
-  │   10.60.0.1  │                 │ FORWARD accept + MASQUERADE          │
-  └──────────────┘                 └──────────────────────────────────────┘
+     Container A                           Container B
+   ┌────────────────┐                    ┌────────────────┐
+   │ eth0 10.60.0.2 │                    │ eth0 10.60.0.3 │
+   │  netkit peer   │                    │  netkit peer   │
+   └───────╥────────┘                    └───────╥────────┘
+           ║                                     ║
+ ┌─ Host ──╫─────────────────────────────────────╫───────────┐
+ │ ┌───────╨────────┐                    ┌───────╨────────┐  │
+ │ │   nk1a2b3c4d   ├┄┄ bpf datapath ┄┄┄▶│   nk5e6f7a8b   │  │
+ │ │ netkit primary │                    │ netkit primary │  │
+ │ └───────┬────────┘                    └───────▲────────┘  │
+ │         └──────────▶ host routing ────────────┘           │
+ │                    /32 per container                      │
+ │                            │ masquerade                   │
+ │                            ▼                              │
+ │                       uplink NIC                          │
+ │                            │                              │
+ └────────────────────────────┼──────────────────────────────┘
+                              ▼
+                           network
 ```
 
-> **Status:** a research prototype, maintained on a best-effort basis. IPv4
-> only, Kubernetes on a single node only, tested on Linux 6.11. See
+> **Status:** research prototype, maintained on a best-effort basis. IPv4 only,
+> single-node Kubernetes, tested on Linux 6.11. See
 > [Known limitations](#known-limitations).
 
 ## Features
 
-- **Two datapaths.** `"datapath": "host"` (the default) needs no BPF: the host
-  routing table forwards between containers. `"datapath": "bpf"` attaches a
-  program to each pair that looks the destination up in a map of local
-  containers and redirects the packet straight to its device, bypassing host
-  IP forwarding. With an `uplink` NIC, container ↔ wire traffic takes the same
-  shortcut. Everything else (the gateway, the host, NAT'd internet traffic)
-  takes the host stack in both.
-- **Extensible.** Other BPF programs can be chained in front of the bpf
-  datapath per network, through a versioned map ABI and a second CNI plugin,
-  `netkit-ext`. Two ship here: `nk_null` (does nothing; measures the cost) and
-  `nk_isolate` (group-based isolation).
-- **Kubernetes.** Passes the 47 upstream `[sig-network] … [Conformance]` tests
-  on single-node k3s with the bpf datapath; Services stay with kube-proxy.
-- **Small.** The plugins are bash; the BPF datapath is one C file of about
-  250 lines and builds with clang and the kernel headers, without libbpf.
+- **Bridgeless:** each container gets a netkit pair, a `/32` host route and a
+  gateway held on a dummy device.
+- **Two datapaths:** `host` (default) routes through the host stack; `bpf`
+  redirects container-to-container traffic straight between devices, and with
+  an `uplink`, container ↔ wire traffic too.
+- **Extensible:** chain your own BPF programs in front of the datapath, through
+  a versioned ABI and the `netkit-ext` plugin.
+- **Kubernetes:** passes the 47 sig-network conformance tests on single-node
+  k3s.
+- **Small:** bash plugins and a BPF program of about 250 lines; no libbpf.
 
 ## Performance
 
-Container to container on one host (2 × Xeon Silver 4509Y, Linux 6.11, mean of
-10 repetitions):
+Container to container on one host, Linux 6.11
+([method and all results](docs/performance.md)):
 
 | | Host routing | Linux bridge | OVS (kernel) | netkit + bpf | veth + bpf |
 |---|---|---|---|---|---|
@@ -53,33 +58,22 @@ Container to container on one host (2 × Xeon Silver 4509Y, Linux 6.11, mean of
 | TCP, one stream (Gbit/s) | 51.8 | 58.3 | 57.4 | 59.2 | 59.8 |
 | TCP_CRR (connections/s) | 20.7k | 25.7k | 25.5k | 26.8k | 26.6k |
 
-- The bpf datapath is faster than a Linux bridge and OVS; host routing is
-  slower than both. Use `"datapath": "bpf"` for performance.
-- On one host, veth with the same bpf datapath is as fast as netkit. netkit's
-  gain is toward the NIC: it sends 10 % more 64 B packets to a 25 GbE link
-  than veth (770 against 697 kpps), about 4 % short of a process on the host.
-- Each extension program costs about 87 cycles (≈ 21 ns) per packet.
-- On single-node k3s, a pod-to-pod packet costs 21 % fewer cycles on the
-  client's core than with Cilium 1.20 as configured in the comparison. Through
-  a ClusterIP Service Cilium is faster, because this plugin leaves Services to
-  kube-proxy.
-
-Method, all results and caveats: [docs/performance.md](docs/performance.md).
+- Toward a NIC, netkit sends 10 % more small packets than veth.
+- Each extension program costs about 87 cycles per packet.
+- On k3s, a pod-to-pod packet costs 21 % fewer cycles than with Cilium as
+  configured; through a Service, Cilium is faster.
 
 ## Requirements
 
-- Linux 6.7 or later with `CONFIG_NETKIT=y` (tested on 6.11)
-- iproute2 6.8 or later (`ip link add … type netkit`)
-- `jq`, `iptables`, `nsenter`, `flock`, `sysctl`, `sha256sum`, and the
-  standard CNI plugins (`host-local` IPAM; `portmap` too for Kubernetes)
-- for `"datapath": "bpf"`: `bpftool` at run time
-- to install from source: `make`, `clang`, a C compiler and the kernel's uapi
-  headers. `make install` builds the BPF objects whichever datapath you use.
-  No libbpf-dev needed.
-- a runtime that uses CNI: containerd, CRI-O or Kubernetes (tested with k3s).
-  Plain Docker does not use CNI.
+- Linux 6.7+ with `CONFIG_NETKIT=y`, and iproute2 6.8+
+- `jq`, `iptables`, `nsenter`, `flock`, `sysctl`, `sha256sum` and the standard
+  CNI plugins (`host-local`; `portmap` for Kubernetes)
+- `bpftool` for the bpf datapath; `make`, `clang`, a C compiler and the kernel
+  uapi headers to install
+- a runtime that uses CNI: containerd, CRI-O or Kubernetes (plain Docker
+  doesn't)
 
-`scripts/check-host.sh` checks all of these and prints what is missing.
+`scripts/check-host.sh` checks all of these.
 
 ## Quick start
 
@@ -87,117 +81,75 @@ Method, all results and caveats: [docs/performance.md](docs/performance.md).
 git clone https://github.com/tariromukute/netkit-simple-cni.git
 cd netkit-simple-cni
 scripts/check-host.sh     # reports anything this host is missing
-sudo make install         # plugins, BPF datapath, and the default network netkit-network (10.60.0.0/16)
+sudo make install         # plugins, BPF datapath, default network netkit-network (10.60.0.0/16)
 ```
 
-Then, as root from the repository root, attach two network namespaces and ping
-from one to the other, without a container runtime:
+Try it with two network namespaces, as root from the repo (`sudo -s` keeps
+you there):
 
 ```bash
-CONF=$(jq -c '.plugins[0] + {cniVersion: .cniVersion, name: .name}' /etc/cni/net.d/20-netkit-simple.conflist)
-export CNI_PATH=/opt/cni/bin CNI_IFNAME=eth0
+# One plugin's config, with the list's cniVersion and name added
+CONF=$(jq -c '.plugins[0] + {cniVersion, name}' /etc/cni/net.d/20-netkit-simple.conflist)
 
-for ns in nk-demo-a nk-demo-b; do
-  ip netns add $ns
-  CNI_COMMAND=ADD CNI_CONTAINERID=$ns CNI_NETNS=/var/run/netns/$ns \
-    /opt/cni/bin/netkit-simple-cni <<<"$CONF" | jq -c '.ips'
-done
-B=$(ip netns exec nk-demo-b ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
-ip netns exec nk-demo-a ping -c 3 "$B"
+# Call the plugin as a runtime does: CNI_* variables, config on stdin
+cni() { CNI_COMMAND=$1 CNI_CONTAINERID=$2 CNI_NETNS=/var/run/netns/$2 CNI_IFNAME=eth0 \
+        CNI_PATH=/opt/cni/bin /opt/cni/bin/netkit-simple-cni <<<"$CONF"; }
 
-for ns in nk-demo-a nk-demo-b; do
-  CNI_COMMAND=DEL CNI_CONTAINERID=$ns CNI_NETNS=/var/run/netns/$ns \
-    /opt/cni/bin/netkit-simple-cni <<<"$CONF"
-  ip netns del $ns
-done
+# Connect two namespaces and ping demo-b from demo-a
+ip netns add demo-a && ip netns add demo-b
+cni ADD demo-a | jq -c '.ips'
+B=$(cni ADD demo-b | jq -r '.ips[0].address | split("/")[0]')
+ip netns exec demo-a ping -c 3 "$B"
+
+# Free both, then remove the gateway and iptables rules DEL leaves
+cni DEL demo-a; cni DEL demo-b; ip netns del demo-a; ip netns del demo-b
 scripts/host-teardown.sh netkit-network
 ```
 
-[docs/getting-started.md](docs/getting-started.md) does the same with the bpf
-datapath and an extension. Container runtimes find the installed network,
-`netkit-network`, in `/etc/cni/net.d`; for Kubernetes, see
-[docs/kubernetes.md](docs/kubernetes.md).
-
-## Configuration
-
-The default network uses the host datapath. For the bpf datapath, set
-`"datapath": "bpf"`:
-
-```json
-{
-  "cniVersion": "1.0.0",
-  "name": "netkit-bpf-network",
-  "plugins": [
-    {
-      "type": "netkit-simple-cni",
-      "mode": "l3",
-      "device": "netkit",
-      "datapath": "bpf",
-      "gatewayDevice": "nkgw0",
-      "ipMasq": true,
-      "ipam": {
-        "type": "host-local",
-        "subnet": "10.63.0.0/16",
-        "gateway": "10.63.0.1",
-        "routes": [{ "dst": "0.0.0.0/0" }]
-      }
-    }
-  ]
-}
-```
-
-`sudo make install-examples` installs this network and six others. Every key,
-and how to choose between the options, is in
-[docs/configuration.md](docs/configuration.md).
+For the bpf datapath, set `"datapath": "bpf"` in the network's config
+([all keys](docs/configuration.md)). Next steps:
+[getting started](docs/getting-started.md) or [Kubernetes](docs/kubernetes.md).
 
 ## Documentation
 
 | | |
 |---|---|
-| [Getting started](docs/getting-started.md) | network namespaces by hand: both datapaths, adding an extension |
-| [Configuration](docs/configuration.md) | every key, choosing a datapath, the example networks |
-| [Architecture](docs/architecture.md) | what the plugin builds, the bpf datapath, its maps and state, the port registry |
+| [Getting started](docs/getting-started.md) | both datapaths and an extension, by hand |
+| [Configuration](docs/configuration.md) | every key and the example networks |
+| [Architecture](docs/architecture.md) | what the plugin builds and how the bpf datapath works |
 | [Design notes](docs/design.md) | why it is built this way |
-| [Extensions](docs/extensions.md) | writing an extension: the ABI, manifests, ordering, setup hooks, cost |
-| [Kubernetes](docs/kubernetes.md) | k3s setup, Services and the fast path, conformance |
+| [Extensions](docs/extensions.md) | writing an extension: ABI, manifests, setup hooks, cost |
+| [Kubernetes](docs/kubernetes.md) | k3s setup, Services, conformance |
 | [Operations](docs/operations.md) | install, inspect, upgrade, tear down, troubleshoot |
-| [Performance](docs/performance.md) | measurements against veth, a bridge, OVS and Cilium |
+| [Performance](docs/performance.md) | against veth, a bridge, OVS and Cilium |
 
 ## Known limitations
 
-- IPv4 only (extension ABI 1).
-- Kubernetes on a single node only: no per-node pod CIDRs or routes between
-  nodes yet. Same-node Service traffic is SNATed to the gateway and takes the
-  host stack.
-- **No policy on the bpf fast path.** With `"datapath": "bpf"`,
-  container-to-container traffic (and container-to-wire traffic with an
-  uplink) bypasses netfilter entirely: no `FORWARD` rules, no conntrack, no
-  Kubernetes NetworkPolicy. The endpoint map is shared by every bpf network,
-  so containers on different bpf networks reach each other directly, and a
-  connection opened from behind the uplink reaches the container. Policy on
-  this path is the job of extensions (`nk_isolate` is a minimal example).
-- With `"datapath": "host"`, `FORWARD` accepts everything from the subnet;
-  there is no isolation between networks or policy toward the host.
-- Extensions attach to container pairs only, not to the uplink.
-- Host state (the dummy, the chains, the BPF pins) is never removed by DEL,
-  only by `scripts/host-teardown.sh`: the same model as the standard `bridge`
-  plugin.
+- IPv4 only; Kubernetes on a single node only.
+- **No policy on the bpf fast path.** Container-to-container traffic, and
+  container ↔ wire traffic with an uplink, bypasses netfilter: no `FORWARD`
+  rules, conntrack or NetworkPolicy. Containers on different bpf networks reach
+  each other, and connections from the wire reach containers directly. Policy
+  there is the job of extensions; `nk_isolate` is a minimal example.
+- With the host datapath, `FORWARD` accepts everything from the subnet: no
+  isolation between networks.
+- Extensions attach to container pairs, not to the uplink.
+- DEL never removes host state (the dummy, the chains, the BPF pins); only
+  `scripts/host-teardown.sh` does.
 
 ## Contributing
 
-Bug reports, questions and pull requests are welcome; see
-[CONTRIBUTING.md](CONTRIBUTING.md). Ask questions in GitHub Discussions, and
-report security problems privately as described in [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Questions go to GitHub Discussions;
+security problems are reported privately, as [SECURITY.md](SECURITY.md)
+describes.
 
-## Citing
+## Citing and license
 
-If you use netkit-simple-cni in research, please cite it. GitHub's "Cite this
-repository" button gives the reference from [CITATION.cff](CITATION.cff).
-
-## License
+To cite netkit-simple-cni, use GitHub's "Cite this repository" button
+([CITATION.cff](CITATION.cff)).
 
 GPL-2.0-only ([LICENSE](LICENSE)). The BPF ABI headers,
 [`bpf/nk_abi.h`](bpf/nk_abi.h) and [`bpf/nk_bpf.h`](bpf/nk_bpf.h), are
-dual-licensed `GPL-2.0-only OR BSD-2-Clause`
-([LICENSES/BSD-2-Clause.txt](LICENSES/BSD-2-Clause.txt)), so extensions and
-tools outside this project can use them under either licence.
+`GPL-2.0-only OR BSD-2-Clause`
+([LICENSES/BSD-2-Clause.txt](LICENSES/BSD-2-Clause.txt)), so extensions outside
+this project can use them under either licence.
