@@ -72,12 +72,16 @@ BPF_PIN=${NETKIT_CNI_BPF_PIN:-/sys/fs/bpf/netkit-simple-cni}
 # result.
 exec 3>&1 1>&2
 
+ADD_ROLLBACK=   # non-empty while cmd_add must undo itself on an error
+
 cni_error() {
     local code=$1 msg=$2 details=${3:-}
     log_debug "ERROR code=$code msg=$msg details=$details"
     # Inside $(...) only the subshell would exit, and the parent would go on
     # to print a second result. Leave the reporting to the parent.
     [ "$BASH_SUBSHELL" -gt 0 ] && exit 1
+    # exit doesn't fire the ERR trap, so an ADD past IPAM is undone here.
+    if [ -n "${ADD_ROLLBACK:-}" ]; then add_cleanup; fi
     if command -v jq >/dev/null 2>&1; then
         jq -cn --arg v "${CNI_VERSION:-1.0.0}" --argjson c "$code" \
             --arg m "$msg" --arg d "$details" \
@@ -463,7 +467,9 @@ cmd_add() {
     ROLLBACK_IP=$ip
     log_debug "allocated $allocated_ip gateway $gateway subnet $subnet static=${STATIC_IP:-no}"
 
-    # From here on, a failure must not leak the link or the lease.
+    # From here on, a failure must not leak the link or the lease: the ERR trap
+    # catches failing commands, ADD_ROLLBACK the errors cni_error reports.
+    ADD_ROLLBACK=1
     trap 'rollback_add "$LINENO" "$BASH_COMMAND"' ERR
 
     ensure_host_network "$subnet" "$gateway"
@@ -559,6 +565,7 @@ cmd_add() {
           static_ip: $static_ip, created: $created}' >"$PORT_RECORD.tmp"
     mv "$PORT_RECORD.tmp" "$PORT_RECORD"
 
+    ADD_ROLLBACK=
     trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
     jq -n \
@@ -578,10 +585,13 @@ cmd_add() {
     log_debug "ADD ok: port $port_id $HOST_IFNAME <-> $CONT_IFNAME $allocated_ip"
 }
 
-rollback_add() {
-    local line=$1 cmd=$2
+# Undo an ADD that failed after IPAM: the bpf entries and program link, the
+# pair, the port record and the lease. Whatever doesn't exist yet is skipped.
+# Runs once: it clears ADD_ROLLBACK and the ERR trap before cleaning up.
+add_cleanup() {
+    ADD_ROLLBACK=
     trap - ERR
-    log_debug "ADD failed at line $line: $cmd -- rolling back"
+    log_debug "rolling back ADD"
     if [ "$DATAPATH" = bpf ]; then
         endpoint_del "${ROLLBACK_IP:-}" "${ROLLBACK_PORT:-}" "${ROLLBACK_IFINDEX:-}"
         "$LOADER" detach "$BPF_OBJECT" "$HOST_IFNAME" --no-wait 2>/dev/null || true
@@ -590,6 +600,12 @@ rollback_add() {
     ip link del "$TMP_IFNAME" 2>/dev/null || true
     rm -f "$PORT_RECORD" "$PORT_RECORD.tmp"
     ipam_del
+}
+
+rollback_add() {
+    local line=$1 cmd=$2
+    log_debug "ADD failed at line $line: $cmd"
+    add_cleanup
     cni_error 11 "ADD failed" "line $line: $cmd"
 }
 

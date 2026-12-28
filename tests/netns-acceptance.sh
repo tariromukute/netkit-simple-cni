@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Acceptance suite for netkit-simple-cni, driven through plain network
 # namespaces so no container runtime is involved: addressing, static IPs,
-# connectivity, CHECK, DEL, leak-free ADD/DEL cycles for every config, and for
+# connectivity, CHECK, DEL, the rollback of a failed ADD (bpf configs), leak-free
+# ADD/DEL cycles for every config, and for
 # `"datapath": "bpf"` configs the map entries, links and the fast-path proof:
 # container <-> container traffic must bypass the host's IP forwarding. Running
 # under a real runtime is covered by nerdctl-acceptance.sh.
@@ -323,6 +324,23 @@ check "no links, port records or leases left" test "$(leak_report)" = "0 0 0"
     bash -c "[ $(map_len nk_ports) -eq 0 ] && [ $(map_len nk_ifindex) -eq 0 ] && [ $(pair_links) -eq 0 ]"
 check "DEL is idempotent" cni DEL nsc-a test-0
 check "DEL without a netns succeeds" bash -c "CNI_COMMAND=DEL CNI_CONTAINERID=test-0 CNI_IFNAME=eth0 CNI_PATH='$CNI_PATH' '$PLUGIN' <<<'$CONF'"
+
+if [ "$DATAPATH" = bpf ]; then
+    echo "-- failed ADD"
+    # A loader that refuses every attach makes the plugin report an error
+    # after the pair and the lease exist; ADD must undo both.
+    FAKE_BPF=$(mktemp -d)
+    jq -n '{role: "base"}' >"$FAKE_BPF/nk_fwd.json"
+    printf '#!/bin/sh\n[ "$1" = attach ] && { echo "attach refused"; exit 1; }\nexit 0\n' >"$FAKE_BPF/nk-load"
+    printf '#!/bin/sh\nexit 0\n' >"$FAKE_BPF/nk-attach"
+    chmod +x "$FAKE_BPF/nk-load" "$FAKE_BPF/nk-attach"
+    FAIL_CONF=$(jq -c --arg d "$FAKE_BPF" '. + {bpfDir: $d} | del(.uplink)' <<<"$CONF")
+    out=$(cni_run ADD "$PLUGIN" nsc-a fail-0 "" "$FAIL_CONF")
+    check "ADD reports the failed attach" \
+        jq -e '.code == 11 and (.msg | startswith("nk-load attach failed"))' <<<"$out"
+    check "the failed ADD left no link, port record or lease" test "$(leak_report)" = "0 0 0"
+    rm -rf "$FAKE_BPF"
+fi
 
 echo "-- $CYCLES ADD/DEL cycles"
 start=$(date +%s.%N); failed=0
