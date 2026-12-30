@@ -190,8 +190,14 @@ deliveries from the wire therefore take zero backlog passes on both devices.
 ### One uplink per host
 
 `nk_config` has one entry, shared by every bpf network. A second network naming
-a different uplink is refused. Two uplinks would need a per-device table and
-policy for choosing between them, which nothing here needs yet.
+a different uplink is refused while the first one exists. Two uplinks would
+need a per-device table and policy for choosing between them, which nothing
+here needs yet.
+
+An uplink that goes away, or comes back with a new ifindex as a re-plugged USB
+NIC does, leaves its link pinned but on no hook. CHECK then fails, and the next
+ADD on a network with an uplink replaces the pin and points `nk_config` at the
+current device.
 
 ### Detaching from a NIC that stays
 

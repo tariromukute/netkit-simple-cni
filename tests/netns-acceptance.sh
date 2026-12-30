@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Acceptance suite for netkit-simple-cni, driven through plain network
 # namespaces so no container runtime is involved: addressing, static IPs,
-# connectivity, CHECK, DEL, the rollback of a failed ADD (bpf configs), leak-free
-# ADD/DEL cycles for every config, host-teardown.sh (--all, pin roots), and for
-# `"datapath": "bpf"` configs the map entries, links and the fast-path proof:
-# container <-> container traffic must bypass the host's IP forwarding. Running
-# under a real runtime is covered by nerdctl-acceptance.sh.
+# connectivity, CHECK, DEL, the rollback of a failed ADD and a re-created uplink
+# (bpf configs), leak-free ADD/DEL cycles for every config, host-teardown.sh
+# (--all, pin roots), and for `"datapath": "bpf"` configs the map entries, links
+# and the fast-path proof: container <-> container traffic must bypass the
+# host's IP forwarding. Running under a real runtime is covered by
+# nerdctl-acceptance.sh.
 #
 #   tests/netns-acceptance.sh [conflist] [cycles]
 #
@@ -150,13 +151,16 @@ cleanup
 # A resolver the namespaces can reach: the host's is usually 127.0.0.53.
 UPSTREAM_DNS=$(awk '/^nameserver/ {print $2; exit}' /run/systemd/resolve/resolv.conf 2>/dev/null)
 UPSTREAM_DNS=${UPSTREAM_DNS:-1.1.1.1}
-ip netns add "$REMOTE_NS"
-ip link add "$UPLINK_DEV" type veth peer name nkupr
-ip link set nkupr netns "$REMOTE_NS"
-ip addr add "$UPLINK_HOST/24" dev "$UPLINK_DEV"; ip link set "$UPLINK_DEV" up
-ip -n "$REMOTE_NS" addr add "$REMOTE_IP/24" dev nkupr
-ip -n "$REMOTE_NS" link set nkupr up; ip -n "$REMOTE_NS" link set lo up
-ip -n "$REMOTE_NS" route add "$SUBNET" via "$UPLINK_HOST"
+setup_uplink() {
+    ip netns add "$REMOTE_NS"
+    ip link add "$UPLINK_DEV" type veth peer name nkupr
+    ip link set nkupr netns "$REMOTE_NS"
+    ip addr add "$UPLINK_HOST/24" dev "$UPLINK_DEV"; ip link set "$UPLINK_DEV" up
+    ip -n "$REMOTE_NS" addr add "$REMOTE_IP/24" dev nkupr
+    ip -n "$REMOTE_NS" link set nkupr up; ip -n "$REMOTE_NS" link set lo up
+    ip -n "$REMOTE_NS" route add "$SUBNET" via "$UPLINK_HOST"
+}
+setup_uplink
 if [ "$DATAPATH" = bpf ]; then
     CONF=$(jq -c --arg u "$UPLINK_DEV" '. + {uplink: $u}' <<<"$CONF")
     WIRE_STAT=$( [ "$DEVICE" = veth ] && echo 11 || echo 10 )   # ST_ING_WIRE / ST_PEER_WIRE
@@ -303,6 +307,25 @@ if command -v iperf3 >/dev/null; then
         echo "     ingress: host forwarded $fwd_delta"
         check "ingress host path: the host IP-forwarded it" test "$fwd_delta" -gt 1000
     fi
+fi
+
+if [ "$DATAPATH" = bpf ]; then
+    echo "-- uplink re-created"
+    # The NIC goes away and comes back under its name with a new ifindex, as a
+    # re-plugged USB NIC does: CHECK notices, and the next ADD takes it over.
+    cleanup_uplink; setup_uplink
+    fails() { ! "$@"; }
+    check "CHECK fails while the uplink has no programs" \
+        fails cni CHECK nsc-a test-0 "" "$(with_prev "$CONF" "$RA")"
+    cni DEL nsc-d test-3 >/dev/null
+    RD=$(cni ADD nsc-d test-3); check "ADD after the uplink came back" jq -e '.ips[0].address' <<<"$RD"
+    check "nk_config points at the new uplink" \
+        bash -c "bpftool map lookup pinned '$MAPS/nk_config' key hex 00 00 00 00 -j |
+                 jq -e '.formatted.value.uplink_ifindex == $(cat "/sys/class/net/$UPLINK_DEV/ifindex")'"
+    check "nk_ingress attached to the new uplink" \
+        test -n "$("$REPO/build/nk-attach" query "$UPLINK_DEV" tcx_ingress 2>/dev/null)"
+    check "a -> remote ping over the new uplink" in_ns nsc-a ping -c 3 -i 0.2 -W 1 "$REMOTE_IP"
+    check "CHECK passes again" cni CHECK nsc-a test-0 "" "$(with_prev "$CONF" "$RA")"
 fi
 
 echo "-- CHECK"
