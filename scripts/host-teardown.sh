@@ -83,7 +83,9 @@ for net in "${NETWORKS[@]}"; do
     if [ -f "$meta" ]; then
         gw=$(jq -r .gateway "$meta"); gw_dev=$(jq -r .gateway_device "$meta")
         ip addr del "$gw/32" dev "$gw_dev" 2>/dev/null && echo "  removed $gw from $gw_dev"
-        if ! ip -4 addr show dev "$gw_dev" 2>/dev/null | grep -q inet &&
+        # Not "| grep -q": under pipefail a SIGPIPE would read as "no address"
+        # and delete a gateway device still in use.
+        if [ -z "$(ip -4 addr show dev "$gw_dev" 2>/dev/null | grep inet)" ] &&
            ip -d -j link show "$gw_dev" 2>/dev/null | jq -e '.[0].linkinfo.info_kind == "dummy"' >/dev/null; then
             ip link del "$gw_dev" && echo "  removed empty gateway device $gw_dev"
         fi

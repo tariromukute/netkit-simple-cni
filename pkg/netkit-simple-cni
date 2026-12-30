@@ -668,16 +668,18 @@ cmd_check() {
     local kind
     kind=$(ip -d -j link show "$HOST_IFNAME" | jq -r '.[0].linkinfo.info_kind')
     [ "$kind" = "$DEVICE" ] || cni_error 100 "host interface has wrong type" "$HOST_IFNAME is $kind, expected $DEVICE"
-    ip route show "${ip%/*}/32" dev "$HOST_IFNAME" | grep -q . ||
+    # Not "| grep -q": under pipefail, grep quitting at the first match can
+    # kill the writer with SIGPIPE and fail a check that should pass.
+    [ -n "$(ip route show "${ip%/*}/32" dev "$HOST_IFNAME")" ] ||
         cni_error 100 "host route missing" "${ip%/*}/32 dev $HOST_IFNAME"
-    ip addr show "$GW_DEV" 2>/dev/null | grep -q "inet $gateway/32" ||
+    [ -n "$(ip addr show "$GW_DEV" 2>/dev/null | grep "inet $gateway/32")" ] ||
         cni_error 100 "gateway address missing" "$gateway/32 on $GW_DEV"
 
     cexec ip link show "$CONT_IFNAME" >/dev/null 2>&1 ||
         cni_error 100 "container interface missing" "$CONT_IFNAME in $CNI_NETNS"
-    cexec ip -4 addr show dev "$CONT_IFNAME" | grep -q "inet $ip " ||
+    [ -n "$(cexec ip -4 addr show dev "$CONT_IFNAME" | grep "inet $ip ")" ] ||
         cni_error 100 "container address missing" "$ip on $CONT_IFNAME"
-    cexec ip route show default | grep -q "via $gateway" ||
+    [ -n "$(cexec ip route show default | grep "via $gateway")" ] ||
         cni_error 100 "container default route missing" "default via $gateway"
 
     if [ "$DATAPATH" = bpf ]; then
@@ -695,7 +697,7 @@ cmd_check() {
             f="$pin/links/$HOST_IFNAME@$hook@$prog"
             [ -e "$f" ] || cni_error 100 "bpf link missing" "$f"
             pid=$(bpftool prog show pinned "$pin/progs/$prog" -j | jq -r .id)
-            "$BPF_DIR/nk-attach" query "$HOST_IFNAME" "$hook" | grep -qx "$pid" ||
+            [ -n "$("$BPF_DIR/nk-attach" query "$HOST_IFNAME" "$hook" | grep -x "$pid")" ] ||
                 cni_error 100 "bpf program not attached" "$prog on $hook of $HOST_IFNAME"
         done
         if [ -n "$UPLINK" ]; then

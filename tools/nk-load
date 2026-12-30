@@ -114,7 +114,8 @@ cmd_attach() {
                         '.programs[] | select(.device == $k and .hook == $h) | .name' "$(manifest_of "$base")" | head -1)
                 bid=""
                 [ -n "$bname" ] && bid=$(prog_id "$NK_BPF_PIN/$base/progs/$bname")
-                if [ -n "$bid" ] && "$ATTACH" query "$dev" "$hook" | grep -qx "$bid"; then
+                # Not "| grep -q": under pipefail an early exit can fail with SIGPIPE.
+                if [ -n "$bid" ] && [ -n "$("$ATTACH" query "$dev" "$hook" | grep -x "$bid")" ]; then
                     how=(--before "$bid")
                 else
                     how=(--first)                  # base not on this hook: first is equivalent
