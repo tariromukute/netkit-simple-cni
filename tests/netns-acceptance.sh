@@ -3,7 +3,7 @@
 # Acceptance suite for netkit-simple-cni, driven through plain network
 # namespaces so no container runtime is involved: addressing, static IPs,
 # connectivity, CHECK, DEL, the rollback of a failed ADD (bpf configs), leak-free
-# ADD/DEL cycles for every config, host-teardown.sh --all, and for
+# ADD/DEL cycles for every config, host-teardown.sh (--all, pin roots), and for
 # `"datapath": "bpf"` configs the map entries, links and the fast-path proof:
 # container <-> container traffic must bypass the host's IP forwarding. Running
 # under a real runtime is covered by nerdctl-acceptance.sh.
@@ -359,9 +359,11 @@ printf "     %.1f ms per ADD+DEL\n" "$(echo "$elapsed * 1000 / $CYCLES" | bc -l)
 "$REPO/scripts/host-teardown.sh" "$NET" >/dev/null
 
 echo "-- host-teardown.sh --all"
-# A scratch state root: one network, plus the files that sit beside networks.
+# A scratch state root: one network, plus the files that sit beside networks
+# (extension state with a ports/ of its own among them).
 TD=$(mktemp -d)
-mkdir -p "$TD/state/net-x/ports" "$TD/state/ext-x" "$TD/state/bpf" "$TD/ipam/net-x"
+mkdir -p "$TD/state/net-x/ports" "$TD/state/ext-x/ports" "$TD/state/bpf" "$TD/ipam/net-x"
+echo '{"datapath": "host"}' >"$TD/state/net-x/network.json"
 echo 7 >"$TD/state/next_port_id"
 NETKIT_CNI_STATE_ROOT="$TD/state" NETKIT_CNI_IPAM_ROOT="$TD/ipam" NETKIT_CNI_BPF_PIN="$TD/pin" \
     "$REPO/scripts/host-teardown.sh" --all >/dev/null 2>&1
@@ -369,6 +371,26 @@ check "--all removes the network's state and leases" \
     bash -c "[ ! -e '$TD/state/net-x' ] && [ ! -e '$TD/ipam/net-x' ]"
 check "--all keeps the port-id counter, BPF hashes and extension state" \
     bash -c "[ -f '$TD/state/next_port_id' ] && [ -d '$TD/state/bpf' ] && [ -d '$TD/state/ext-x' ]"
+rm -rf "$TD"
+
+echo "-- host-teardown.sh and pin roots"
+# Only bpf networks on the same pin root keep the pinned objects. net-y has no
+# bpf_pin, so it counts as on the default root. No nk-load in bpf_dir: plain rm.
+TD=$(mktemp -d)
+mkdir -p "$TD/pin/nk_fwd" "$TD/state/net-x" "$TD/state/net-y" "$TD/state/net-z"
+for n in net-x net-z; do
+    jq -n --arg pin "$TD/pin" --arg dir "$TD" '{datapath: "bpf", bpf_pin: $pin, bpf_dir: $dir}' \
+        >"$TD/state/$n/network.json"
+done
+echo '{"datapath": "bpf"}' >"$TD/state/net-y/network.json"
+scratch_teardown() {
+    NETKIT_CNI_STATE_ROOT="$TD/state" NETKIT_CNI_IPAM_ROOT="$TD/ipam" NETKIT_CNI_BPF_PIN="$TD/pin" \
+        "$REPO/scripts/host-teardown.sh" "$@" >/dev/null 2>&1
+}
+scratch_teardown net-x
+check "a bpf network on the same pin root keeps the pinned objects" test -d "$TD/pin/nk_fwd"
+scratch_teardown net-z
+check "one on another pin root doesn't" test ! -e "$TD/pin"
 rm -rf "$TD"
 
 echo "== $NET: $PASS passed, $FAIL failed"

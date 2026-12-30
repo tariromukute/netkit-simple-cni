@@ -335,10 +335,11 @@ ensure_host_network() {
         --arg mode "$MODE" --arg device "$DEVICE" --argjson ip_masq "$IP_MASQ" \
         --arg datapath "$DATAPATH" --arg uplink "$UPLINK" --arg bpf_dir "$BPF_DIR" \
         --arg bpf_object "$( [ "$DATAPATH" = bpf ] && echo "$BPF_OBJECT" )" \
+        --arg bpf_pin "$( [ "$DATAPATH" = bpf ] && echo "$BPF_PIN" )" \
         '{subnet: $subnet, gateway: $gateway, gateway_device: $gw_dev,
           mode: $mode, device: $device, ip_masq: $ip_masq,
           datapath: $datapath, bpf_object: $bpf_object, uplink: $uplink,
-          bpf_dir: $bpf_dir}' >"$NET_STATE/network.json"
+          bpf_dir: $bpf_dir, bpf_pin: $bpf_pin}' >"$NET_STATE/network.json"
 }
 
 # Port ids key the host-wide nk_ports map, so they are allocated host-wide

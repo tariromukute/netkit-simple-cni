@@ -19,7 +19,8 @@ set -uo pipefail
 STATE_ROOT=${NETKIT_CNI_STATE_ROOT:-/var/lib/cni/netkit-simple-cni}
 IPAM_ROOT=${NETKIT_CNI_IPAM_ROOT:-/var/lib/cni/networks}
 IPT="iptables -w 10"
-BPF_PIN=${NETKIT_CNI_BPF_PIN:-/sys/fs/bpf/netkit-simple-cni}
+DEFAULT_BPF_PIN=/sys/fs/bpf/netkit-simple-cni
+BPF_PIN=${NETKIT_CNI_BPF_PIN:-$DEFAULT_BPF_PIN}
 
 le32_hex() {
     printf '%02x %02x %02x %02x' $(($1 & 255)) $((($1 >> 8) & 255)) $((($1 >> 16) & 255)) $((($1 >> 24) & 255))
@@ -34,11 +35,12 @@ ip_hex() {
 [ $# -ge 1 ] || { echo "usage: $0 <network>... | --all" >&2; exit 2; }
 
 if [ "$1" = "--all" ]; then
-    # Networks only: the port-id counter, the BPF object hashes and extension
-    # state live in the same directory.
+    # Networks only, which ADD marks with network.json before any port record:
+    # the port-id counter, the BPF object hashes and extension state (which may
+    # have a ports/ of its own) live in the same directory.
     NETWORKS=()
     for dir in "$STATE_ROOT"/*/; do
-        [ -f "$dir/network.json" ] || [ -d "$dir/ports" ] || continue
+        [ -f "$dir/network.json" ] || continue
         dir=${dir%/}; NETWORKS+=("${dir##*/}")
     done
 else
@@ -106,11 +108,15 @@ for spec in "filter FORWARD NKCNI-FORWARD" "nat POSTROUTING NKCNI-POSTROUTING"; 
     fi
 done
 
-# Pinned BPF programs and maps go when no bpf-datapath network is left.
+# Pinned BPF programs and maps go when no bpf-datapath network on this pin root
+# is left; a record without bpf_pin counts as on the default root.
 if [ -d "$BPF_PIN" ]; then
     still_bpf=0
     for meta in "$STATE_ROOT"/*/network.json; do
-        [ -f "$meta" ] && [ "$(jq -r '.datapath // "host"' "$meta")" = bpf ] && still_bpf=1
+        [ -f "$meta" ] &&
+            jq -e --arg pin "$BPF_PIN" --arg def "$DEFAULT_BPF_PIN" \
+                '.datapath == "bpf" and ((.bpf_pin // "") | if . == "" then $def else . end) == $pin' \
+                "$meta" >/dev/null && still_bpf=1
     done
     if [ "$still_bpf" = 0 ]; then
         # An uplink's links: unpin and wait for the NIC's hooks to clear
