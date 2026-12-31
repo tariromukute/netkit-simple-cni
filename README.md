@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/tariromukute/netkit-simple-cni/actions/workflows/ci.yml/badge.svg)](https://github.com/tariromukute/netkit-simple-cni/actions/workflows/ci.yml)
 [![License: GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-blue.svg)](LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25829460.svg)](https://doi.org/10.5281/zenodo.25829460)
 
 A small Linux CNI plugin for containerd and Kubernetes that connects containers
 with [netkit](https://lwn.net/Articles/949960/) devices instead of a bridge,
@@ -145,8 +146,15 @@ describes.
 
 ## Citing and license
 
-To cite netkit-simple-cni, use GitHub's "Cite this repository" button
-([CITATION.cff](CITATION.cff)).
+Cite as:
+
+> Mukute, T. (2026). netkit-simple-cni: a minimal, extensible netkit CNI
+> plugin. Zenodo. https://doi.org/10.5281/zenodo.25829460
+
+That DOI covers every version and resolves to the latest; v0.1.0 alone is
+[10.5281/zenodo.25829461](https://doi.org/10.5281/zenodo.25829461). GitHub's
+"Cite this repository" button ([CITATION.cff](CITATION.cff)) gives BibTeX and
+APA.
 
 GPL-2.0-only ([LICENSE](LICENSE)). The BPF ABI headers,
 [`bpf/nk_abi.h`](bpf/nk_abi.h) and [`bpf/nk_bpf.h`](bpf/nk_bpf.h), are
