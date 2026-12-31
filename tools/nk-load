@@ -95,13 +95,24 @@ cmd_ensure() {
 
 link_pin() { echo "$NK_BPF_PIN/$1/links/$2@$3@$4"; }   # object dev hook prog ("." is reserved on bpffs)
 
+# link_on_hook <pin> <dev> <hook>: succeeds if the link pinned at <pin> is
+# attached to <hook> of <dev>. When a device is deleted, its pin files remain
+# but their links are attached to nothing, so this fails.
+link_on_hook() {
+    local id
+    id=$(bpftool link show pinned "$1" -j 2>/dev/null | jq -r '.id // empty')
+    [ -n "$id" ] &&
+        [ -n "$("$ATTACH" query-json "$2" "$3" 2>/dev/null |
+                jq --argjson id "$id" '.programs[] | select(.link_id == $id)')" ]
+}
+
 cmd_attach() {
     local name=$1 kind=$2 dev=$3 base=${4:-} m pin entries
     m=$(manifest_of "$name"); pin="$NK_BPF_PIN/$name"
     [ -d "$pin/progs" ] || err "'$name' is not loaded"
     entries=$(jq -c --arg k "$kind" '.programs[] | select(.device == $k)' "$m")
     [ -n "$entries" ] || return 0              # nothing for this kind of device
-    local e pname hook order bname bid
+    local e pname hook order bname bid lpin
     while read -r e; do
         pname=$(jq -r .name <<<"$e"); hook=$(jq -r .hook <<<"$e"); order=$(jq -r '.order // "last"' <<<"$e")
         local -a how=()
@@ -114,14 +125,19 @@ cmd_attach() {
                         '.programs[] | select(.device == $k and .hook == $h) | .name' "$(manifest_of "$base")" | head -1)
                 bid=""
                 [ -n "$bname" ] && bid=$(prog_id "$NK_BPF_PIN/$base/progs/$bname")
-                if [ -n "$bid" ] && "$ATTACH" query "$dev" "$hook" | grep -qx "$bid"; then
+                # Not "| grep -q": under pipefail an early exit can fail with SIGPIPE.
+                if [ -n "$bid" ] && [ -n "$("$ATTACH" query "$dev" "$hook" | grep -x "$bid")" ]; then
                     how=(--before "$bid")
                 else
                     how=(--first)                  # base not on this hook: first is equivalent
                 fi ;;
             *) err "'$name': unknown order '$order'" ;;
         esac
-        "$ATTACH" link "$pin/progs/$pname" "$dev" "$hook" "$(link_pin "$name" "$dev" "$hook" "$pname")" "${how[@]}" ||
+        lpin=$(link_pin "$name" "$dev" "$hook" "$pname")
+        # nk-attach does nothing when the pin file exists, so remove one left by
+        # a deleted device (maybe re-created under the same name) first.
+        if [ -e "$lpin" ] && ! link_on_hook "$lpin" "$dev" "$hook"; then rm -f "$lpin"; fi
+        "$ATTACH" link "$pin/progs/$pname" "$dev" "$hook" "$lpin" "${how[@]}" ||
             err "attaching $name/$pname to $hook of $dev failed"
     done <<<"$entries"
 }

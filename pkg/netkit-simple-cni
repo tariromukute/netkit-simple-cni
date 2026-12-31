@@ -335,10 +335,11 @@ ensure_host_network() {
         --arg mode "$MODE" --arg device "$DEVICE" --argjson ip_masq "$IP_MASQ" \
         --arg datapath "$DATAPATH" --arg uplink "$UPLINK" --arg bpf_dir "$BPF_DIR" \
         --arg bpf_object "$( [ "$DATAPATH" = bpf ] && echo "$BPF_OBJECT" )" \
+        --arg bpf_pin "$( [ "$DATAPATH" = bpf ] && echo "$BPF_PIN" )" \
         '{subnet: $subnet, gateway: $gateway, gateway_device: $gw_dev,
           mode: $mode, device: $device, ip_masq: $ip_masq,
           datapath: $datapath, bpf_object: $bpf_object, uplink: $uplink,
-          bpf_dir: $bpf_dir}' >"$NET_STATE/network.json"
+          bpf_dir: $bpf_dir, bpf_pin: $bpf_pin}' >"$NET_STATE/network.json"
 }
 
 # Port ids key the host-wide nk_ports map, so they are allocated host-wide
@@ -428,14 +429,17 @@ endpoint_del() {   # ip port_id ifindex [maps_dir] -- absent entries and maps ar
 }
 
 # Point the datapath at the uplink NIC (nk_config) and attach the object's
-# uplink programs to it, once per host. A second, different uplink is refused.
+# uplink programs to it, once per host. A second, different uplink is refused
+# while the first still exists; one that is gone (unplugged, or back under a
+# new ifindex, as a re-plugged USB NIC is) is replaced, links included.
 ensure_uplink() {
     local ifindex current
     ifindex=$(cat "/sys/class/net/$UPLINK/ifindex" 2>/dev/null) ||
         cni_error 7 "uplink device not found" "$UPLINK"
     current=$(bpftool map lookup pinned "$OBJ_MAPS/nk_config" key hex 00 00 00 00 -j |
               jq -r '(.formatted.value.uplink_ifindex // empty)')
-    if [ -n "$current" ] && [ "$current" != 0 ] && [ "$current" != "$ifindex" ]; then
+    if [ -n "$current" ] && [ "$current" != 0 ] && [ "$current" != "$ifindex" ] &&
+       grep -qsx "$current" /sys/class/net/*/ifindex; then
         cni_error 11 "a different uplink is already configured" \
             "ifindex $current is the uplink on this host; one uplink per host"
     fi
@@ -668,40 +672,42 @@ cmd_check() {
     local kind
     kind=$(ip -d -j link show "$HOST_IFNAME" | jq -r '.[0].linkinfo.info_kind')
     [ "$kind" = "$DEVICE" ] || cni_error 100 "host interface has wrong type" "$HOST_IFNAME is $kind, expected $DEVICE"
-    ip route show "${ip%/*}/32" dev "$HOST_IFNAME" | grep -q . ||
+    # Not "| grep -q": under pipefail, grep quitting at the first match can
+    # kill the writer with SIGPIPE and fail a check that should pass.
+    [ -n "$(ip route show "${ip%/*}/32" dev "$HOST_IFNAME")" ] ||
         cni_error 100 "host route missing" "${ip%/*}/32 dev $HOST_IFNAME"
-    ip addr show "$GW_DEV" 2>/dev/null | grep -q "inet $gateway/32" ||
+    [ -n "$(ip addr show "$GW_DEV" 2>/dev/null | grep "inet $gateway/32")" ] ||
         cni_error 100 "gateway address missing" "$gateway/32 on $GW_DEV"
 
     cexec ip link show "$CONT_IFNAME" >/dev/null 2>&1 ||
         cni_error 100 "container interface missing" "$CONT_IFNAME in $CNI_NETNS"
-    cexec ip -4 addr show dev "$CONT_IFNAME" | grep -q "inet $ip " ||
+    [ -n "$(cexec ip -4 addr show dev "$CONT_IFNAME" | grep "inet $ip ")" ] ||
         cni_error 100 "container address missing" "$ip on $CONT_IFNAME"
-    cexec ip route show default | grep -q "via $gateway" ||
+    [ -n "$(cexec ip route show default | grep "via $gateway")" ] ||
         cni_error 100 "container default route missing" "default via $gateway"
 
     if [ "$DATAPATH" = bpf ]; then
-        local port_id pin entry f hook prog pid
+        local port_id pin entry f hook prog pid dkind dev
         port_id=$(jq -r '.port_id' "$PORT_RECORD")
         bpftool map lookup pinned "$OBJ_MAPS/nk_endpoints" key hex $(ip_hex "${ip%/*}") >/dev/null 2>&1 ||
             cni_error 100 "bpf endpoint missing" "${ip%/*} not in $OBJ_MAPS/nk_endpoints"
         bpftool map lookup pinned "$OBJ_MAPS/nk_ports" key hex $(le32_hex "$port_id") >/dev/null 2>&1 ||
             cni_error 100 "bpf port missing" "port $port_id not in $OBJ_MAPS/nk_ports"
-        # Every program the manifest puts on this kind of device must be
-        # linked (pin present) and attached (on the hook).
+        # Every program the manifest puts on this kind of device, and on the
+        # uplink, must be linked (pin present) and attached (on the hook): a pin
+        # outlives a device that goes away.
         pin="$BPF_PIN/$BPF_OBJECT"
-        for entry in $(jq -c --arg k "$DEVICE" '.programs[] | select(.device == $k) | [.name, .hook]' "$BPF_DIR/$BPF_OBJECT.json"); do
-            prog=$(jq -r '.[0]' <<<"$entry"); hook=$(jq -r '.[1]' <<<"$entry")
-            f="$pin/links/$HOST_IFNAME@$hook@$prog"
-            [ -e "$f" ] || cni_error 100 "bpf link missing" "$f"
-            pid=$(bpftool prog show pinned "$pin/progs/$prog" -j | jq -r .id)
-            "$BPF_DIR/nk-attach" query "$HOST_IFNAME" "$hook" | grep -qx "$pid" ||
-                cni_error 100 "bpf program not attached" "$prog on $hook of $HOST_IFNAME"
+        for dkind in "$DEVICE" ${UPLINK:+uplink}; do
+            if [ "$dkind" = uplink ]; then dev=$UPLINK; else dev=$HOST_IFNAME; fi
+            for entry in $(jq -c --arg k "$dkind" '.programs[] | select(.device == $k) | [.name, .hook]' "$BPF_DIR/$BPF_OBJECT.json"); do
+                prog=$(jq -r '.[0]' <<<"$entry"); hook=$(jq -r '.[1]' <<<"$entry")
+                f="$pin/links/$dev@$hook@$prog"
+                [ -e "$f" ] || cni_error 100 "bpf link missing" "$f"
+                pid=$(bpftool prog show pinned "$pin/progs/$prog" -j | jq -r .id)
+                [ -n "$("$BPF_DIR/nk-attach" query "$dev" "$hook" | grep -x "$pid")" ] ||
+                    cni_error 100 "bpf program not attached" "$prog on $hook of $dev"
+            done
         done
-        if [ -n "$UPLINK" ]; then
-            ls "$pin/links/$UPLINK"@* >/dev/null 2>&1 ||
-                cni_error 100 "bpf program not attached to the uplink" "no link of $BPF_OBJECT on $UPLINK"
-        fi
     fi
 }
 

@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Acceptance suite for netkit-simple-cni, driven through plain network
 # namespaces so no container runtime is involved: addressing, static IPs,
-# connectivity, CHECK, DEL, the rollback of a failed ADD (bpf configs), leak-free
-# ADD/DEL cycles for every config, host-teardown.sh --all, and for
-# `"datapath": "bpf"` configs the map entries, links and the fast-path proof:
-# container <-> container traffic must bypass the host's IP forwarding. Running
-# under a real runtime is covered by nerdctl-acceptance.sh.
+# connectivity, CHECK, DEL, the rollback of a failed ADD and a re-created uplink
+# (bpf configs), leak-free ADD/DEL cycles for every config, host-teardown.sh
+# (--all, pin roots), and for `"datapath": "bpf"` configs the map entries, links
+# and the fast-path proof: container <-> container traffic must bypass the
+# host's IP forwarding. Running under a real runtime is covered by
+# nerdctl-acceptance.sh.
 #
 #   tests/netns-acceptance.sh [conflist] [cycles]
 #
@@ -150,13 +151,16 @@ cleanup
 # A resolver the namespaces can reach: the host's is usually 127.0.0.53.
 UPSTREAM_DNS=$(awk '/^nameserver/ {print $2; exit}' /run/systemd/resolve/resolv.conf 2>/dev/null)
 UPSTREAM_DNS=${UPSTREAM_DNS:-1.1.1.1}
-ip netns add "$REMOTE_NS"
-ip link add "$UPLINK_DEV" type veth peer name nkupr
-ip link set nkupr netns "$REMOTE_NS"
-ip addr add "$UPLINK_HOST/24" dev "$UPLINK_DEV"; ip link set "$UPLINK_DEV" up
-ip -n "$REMOTE_NS" addr add "$REMOTE_IP/24" dev nkupr
-ip -n "$REMOTE_NS" link set nkupr up; ip -n "$REMOTE_NS" link set lo up
-ip -n "$REMOTE_NS" route add "$SUBNET" via "$UPLINK_HOST"
+setup_uplink() {
+    ip netns add "$REMOTE_NS"
+    ip link add "$UPLINK_DEV" type veth peer name nkupr
+    ip link set nkupr netns "$REMOTE_NS"
+    ip addr add "$UPLINK_HOST/24" dev "$UPLINK_DEV"; ip link set "$UPLINK_DEV" up
+    ip -n "$REMOTE_NS" addr add "$REMOTE_IP/24" dev nkupr
+    ip -n "$REMOTE_NS" link set nkupr up; ip -n "$REMOTE_NS" link set lo up
+    ip -n "$REMOTE_NS" route add "$SUBNET" via "$UPLINK_HOST"
+}
+setup_uplink
 if [ "$DATAPATH" = bpf ]; then
     CONF=$(jq -c --arg u "$UPLINK_DEV" '. + {uplink: $u}' <<<"$CONF")
     WIRE_STAT=$( [ "$DEVICE" = veth ] && echo 11 || echo 10 )   # ST_ING_WIRE / ST_PEER_WIRE
@@ -305,6 +309,25 @@ if command -v iperf3 >/dev/null; then
     fi
 fi
 
+if [ "$DATAPATH" = bpf ]; then
+    echo "-- uplink re-created"
+    # The NIC goes away and comes back under its name with a new ifindex, as a
+    # re-plugged USB NIC does: CHECK notices, and the next ADD takes it over.
+    cleanup_uplink; setup_uplink
+    fails() { ! "$@"; }
+    check "CHECK fails while the uplink has no programs" \
+        fails cni CHECK nsc-a test-0 "" "$(with_prev "$CONF" "$RA")"
+    cni DEL nsc-d test-3 >/dev/null
+    RD=$(cni ADD nsc-d test-3); check "ADD after the uplink came back" jq -e '.ips[0].address' <<<"$RD"
+    check "nk_config points at the new uplink" \
+        bash -c "bpftool map lookup pinned '$MAPS/nk_config' key hex 00 00 00 00 -j |
+                 jq -e '.formatted.value.uplink_ifindex == $(cat "/sys/class/net/$UPLINK_DEV/ifindex")'"
+    check "nk_ingress attached to the new uplink" \
+        test -n "$("$REPO/build/nk-attach" query "$UPLINK_DEV" tcx_ingress 2>/dev/null)"
+    check "a -> remote ping over the new uplink" in_ns nsc-a ping -c 3 -i 0.2 -W 1 "$REMOTE_IP"
+    check "CHECK passes again" cni CHECK nsc-a test-0 "" "$(with_prev "$CONF" "$RA")"
+fi
+
 echo "-- CHECK"
 CONF_A=$(jq -c --argjson prev "$RA" '. + {prevResult: $prev}' <<<"$CONF")
 check "CHECK passes on a healthy attachment" cni CHECK nsc-a test-0 "" "$CONF_A"
@@ -359,9 +382,11 @@ printf "     %.1f ms per ADD+DEL\n" "$(echo "$elapsed * 1000 / $CYCLES" | bc -l)
 "$REPO/scripts/host-teardown.sh" "$NET" >/dev/null
 
 echo "-- host-teardown.sh --all"
-# A scratch state root: one network, plus the files that sit beside networks.
+# A scratch state root: one network, plus the files that sit beside networks
+# (extension state with a ports/ of its own among them).
 TD=$(mktemp -d)
-mkdir -p "$TD/state/net-x/ports" "$TD/state/ext-x" "$TD/state/bpf" "$TD/ipam/net-x"
+mkdir -p "$TD/state/net-x/ports" "$TD/state/ext-x/ports" "$TD/state/bpf" "$TD/ipam/net-x"
+echo '{"datapath": "host"}' >"$TD/state/net-x/network.json"
 echo 7 >"$TD/state/next_port_id"
 NETKIT_CNI_STATE_ROOT="$TD/state" NETKIT_CNI_IPAM_ROOT="$TD/ipam" NETKIT_CNI_BPF_PIN="$TD/pin" \
     "$REPO/scripts/host-teardown.sh" --all >/dev/null 2>&1
@@ -369,6 +394,26 @@ check "--all removes the network's state and leases" \
     bash -c "[ ! -e '$TD/state/net-x' ] && [ ! -e '$TD/ipam/net-x' ]"
 check "--all keeps the port-id counter, BPF hashes and extension state" \
     bash -c "[ -f '$TD/state/next_port_id' ] && [ -d '$TD/state/bpf' ] && [ -d '$TD/state/ext-x' ]"
+rm -rf "$TD"
+
+echo "-- host-teardown.sh and pin roots"
+# Only bpf networks on the same pin root keep the pinned objects. net-y has no
+# bpf_pin, so it counts as on the default root. No nk-load in bpf_dir: plain rm.
+TD=$(mktemp -d)
+mkdir -p "$TD/pin/nk_fwd" "$TD/state/net-x" "$TD/state/net-y" "$TD/state/net-z"
+for n in net-x net-z; do
+    jq -n --arg pin "$TD/pin" --arg dir "$TD" '{datapath: "bpf", bpf_pin: $pin, bpf_dir: $dir}' \
+        >"$TD/state/$n/network.json"
+done
+echo '{"datapath": "bpf"}' >"$TD/state/net-y/network.json"
+scratch_teardown() {
+    NETKIT_CNI_STATE_ROOT="$TD/state" NETKIT_CNI_IPAM_ROOT="$TD/ipam" NETKIT_CNI_BPF_PIN="$TD/pin" \
+        "$REPO/scripts/host-teardown.sh" "$@" >/dev/null 2>&1
+}
+scratch_teardown net-x
+check "a bpf network on the same pin root keeps the pinned objects" test -d "$TD/pin/nk_fwd"
+scratch_teardown net-z
+check "one on another pin root doesn't" test ! -e "$TD/pin"
 rm -rf "$TD"
 
 echo "== $NET: $PASS passed, $FAIL failed"
